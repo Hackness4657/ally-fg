@@ -6,6 +6,7 @@ on:
     tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,6 +15,7 @@ env:
   RUNTIME_TAG: runtime-v2
   RUNTIME_ASSET: Ally-FrameGen-Runtime-XDNA2-v2-win-x64.zip
   RUNTIME_SHA256: C7B95B33FE2BCB306BFA628DE70500694259D5C1D9F1268747FF98F76E9F34E7
+  UPSTREAM_REPO: sdil87/ally-fg
 
 jobs:
   build:
@@ -75,8 +77,14 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path pkg, dist -Force | Out-Null
-          $url = "https://github.com/${{ github.repository }}/releases/download/${{ env.RUNTIME_TAG }}/${{ env.RUNTIME_ASSET }}"
-          Invoke-WebRequest -Uri $url -OutFile "${{ env.RUNTIME_ASSET }}"
+          $forkUrl = "https://github.com/${{ github.repository }}/releases/download/${{ env.RUNTIME_TAG }}/${{ env.RUNTIME_ASSET }}"
+          $upstreamUrl = "https://github.com/${{ env.UPSTREAM_REPO }}/releases/download/${{ env.RUNTIME_TAG }}/${{ env.RUNTIME_ASSET }}"
+          try {
+            Invoke-WebRequest -Uri $forkUrl -OutFile "${{ env.RUNTIME_ASSET }}" -ErrorAction Stop
+          } catch {
+            Write-Output "Runtime asset not hosted on fork releases; fetching SHA256-pinned pack from ${{ env.UPSTREAM_REPO }}..."
+            Invoke-WebRequest -Uri $upstreamUrl -OutFile "${{ env.RUNTIME_ASSET }}" -ErrorAction Stop
+          }
           $actual = (Get-FileHash "${{ env.RUNTIME_ASSET }}" -Algorithm SHA256).Hash
           if ($actual -ne "${{ env.RUNTIME_SHA256 }}") {
             Write-Error "Runtime SHA-256 mismatch! Expected ${{ env.RUNTIME_SHA256 }}, got $actual"
