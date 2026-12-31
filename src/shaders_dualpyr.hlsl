@@ -19,11 +19,11 @@ cbuffer Params : register(b0) {
     int uRealFps;
     int uOutFps;
     float uAlpha;      // Interpolation phase (0..1)
-    int uModeIdx;      // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120, 5=4X, 6=A60
+    int uModeIdx;      // 0=2X, 1=3X, 2=A72, 3=A90, 4=A120, 5=4X, 6=A60, 7=A144, 8=A165
     int uSplit;
     int uMenuOpen;
     int uMenuSel;
-    int uFlags;        // bit1=fg_on, bit3=show_graph, bit4=autostart_on
+    int uFlags;        // bit1=fg_on, bit3=show_graph, bit4=autostart_on, bit5=live3d_cap_on, bit6=suppress_2d_hud
     int4 uVer;         // (major, minor, patch, 0) from CARGO_PKG_VERSION
     float4 uGraph[16];
 };
@@ -57,18 +57,19 @@ float4 ps_downscale(VSOut i) : SV_TARGET {
 // =========================================================================
 // HUD / Overlay Rendering
 // =========================================================================
-static const uint GLYPHS[35] = {
+static const uint GLYPHS[36] = {
     31599u, 29850u, 29671u, 31207u, 18925u,
     31183u, 31695u,  9511u, 31727u, 31215u,
      4772u,     0u, 23530u, 15083u, 15211u,
     29391u,  4815u, 31567u, 29847u, 29257u,
     23421u, 23407u, 31599u,  5103u, 31183u,
      9367u, 31597u, 23213u,  1040u,  1488u,
-     5393u, 23533u, 23275u, 11117u,  8192u
+     5393u, 23533u, 23275u, 11117u,  8192u,
+    29263u
 };
 
 bool sample_glyph(int g, int cx, int cy) {
-    if (g < 0 || g > 34 || cx < 0 || cx >= 3 || cy < 0 || cy >= 5) return false;
+    if (g < 0 || g > 35 || cx < 0 || cx >= 3 || cy < 0 || cy >= 5) return false;
     uint bit = uint(cy * 3 + cx);
     return ((GLYPHS[g] >> bit) & 1u) != 0u;
 }
@@ -100,6 +101,7 @@ int menu_char(int row, int col) {
     int fg = (uFlags & 2);
     int gr = (uFlags & 8);
     int au = (uFlags & 16);
+    int l3d = (uFlags & 32);
     if (row == 0) {
         static const int L[7] = {20, 22, 14, 15, 11, 28, 11};
         if (col < 9) return L[col - 2];
@@ -109,6 +111,8 @@ int menu_char(int row, int col) {
         if (uModeIdx == 6) { if (col == 9) return 12; if (col == 10) return 6; if (col == 11) return 0; return 11; }
         if (uModeIdx == 2) { if (col == 9) return 12; if (col == 10) return 7; if (col == 11) return 2; return 11; }
         if (uModeIdx == 3) { if (col == 9) return 12; if (col == 10) return 9; if (col == 11) return 0; return 11; }
+        if (uModeIdx == 7) { if (col == 9) return 12; if (col == 10) return 1; if (col == 11) return 4; if (col == 12) return 4; return 11; }
+        if (uModeIdx == 8) { if (col == 9) return 12; if (col == 10) return 1; if (col == 11) return 6; if (col == 12) return 5; return 11; }
         if (col == 9) return 12; if (col == 10) return 1; if (col == 11) return 2; if (col == 12) return 0;
         return 11;
     }
@@ -134,13 +138,21 @@ int menu_char(int row, int col) {
         return (col == 10 || col == 11) ? 16 : 11;
     }
     if (row == 4) {
+        // 3DCAP : ON / OFF (WGC per-window game capture + WDA_NONE Live 3D capturable output)
+        static const int L[7] = {3, 14, 35, 12, 23, 28, 11};
+        if (col < 9) return L[col - 2];
+        if (col == 9) return 22;
+        if (l3d != 0) { return (col == 10) ? 21 : 11; }
+        return (col == 10 || col == 11) ? 16 : 11;
+    }
+    if (row == 5) {
         static const int L[7] = {13, 22, 22, 25, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
         if (au != 0) { return (col == 10) ? 21 : 11; }
         return (col == 10 || col == 11) ? 16 : 11;
     }
-    if (row == 5) {
+    if (row == 6) {
         static const int L[7] = {16, 17, 11, 11, 11, 28, 11};
         if (col < 9) return L[col - 2];
         if (col == 9) return 22;
@@ -153,21 +165,21 @@ int menu_char(int row, int col) {
 float3 draw_menu_hud(float3 base, float2 pos) {
     int mx = int(pos.x) - 14;
     int my = int(pos.y) - 52;
-    if (mx < 0 || my < 0 || mx >= 196 || my >= 190) return base;
-    bool border = (mx == 0 || my == 0 || mx == 195 || my == 189);
+    if (mx < 0 || my < 0 || mx >= 196 || my >= 215) return base;
+    bool border = (mx == 0 || my == 0 || mx == 195 || my == 214);
     float3 bg = border ? float3(0.28, 0.72, 0.95) : float3(0.03, 0.04, 0.07);
     float3 col = lerp(base, bg, border ? 0.90 : 0.80);
-    // Subtle divider + centered version footer (e.g. V0.5.0) below the 6 settings rows
-    if (my == 164 && mx >= 10 && mx < 186) {
+    // Subtle divider + centered version footer (e.g. V0.6.0) below the 7 settings rows
+    if (my == 189 && mx >= 10 && mx < 186) {
         return lerp(col, float3(0.28, 0.72, 0.95), 0.35);
     }
-    if (my >= 171 && my < 181) {
+    if (my >= 196 && my < 206) {
         int vlen = 0;
         int tmp = version_char(0, vlen);
         int text_w = vlen * 8 - 2;
         int x0 = (196 - text_w) / 2;
         int vx = mx - x0;
-        int vy = my - 171;
+        int vy = my - 196;
         if (vx >= 0 && vx < text_w) {
             int slot = vx / 8;
             int lx = vx - slot * 8;
@@ -181,7 +193,7 @@ float3 draw_menu_hud(float3 base, float2 pos) {
         return col;
     }
     int ry = my - 10;
-    if (ry < 0 || ry >= 150) return col;
+    if (ry < 0 || ry >= 175) return col;
     int row = ry / 25;
     int ly = ry - row * 25;
     if (row == uMenuSel) col = lerp(col, float3(0.10, 0.36, 0.52), 0.55);
@@ -265,10 +277,17 @@ float3 apply_overlay(float3 out_col, float2 pos) {
     if (uSplit != 0 && abs(pos.x - uRes.x * 0.5) < 1.5) {
         out_col = float3(0.20, 0.90, 1.0);
     }
-    if (pos.x < 286.0 && pos.y < 275.0) {
-        if (uShowFps != 0) { out_col = draw_fps_hud(out_col, pos); }
-        if ((uFlags & 8) != 0) { out_col = draw_frametime_graph(out_col, pos); }
-        if (uMenuOpen != 0) { out_col = draw_menu_hud(out_col, pos); }
+    // When Live 3D NPU presenter is actively capturing our output and menu is closed,
+    // keep the output frame 100% free of 2D HUD boxes so stereo depth synthesis stays pristine!
+    if ((uFlags & 64) != 0 && uMenuOpen == 0) {
+        return out_col;
+    }
+    float hud_scale = (uRes.y >= 1800.0) ? 2.0 : ((uRes.y >= 1350.0) ? 1.5 : 1.0);
+    float2 hpos = pos / hud_scale;
+    if (hpos.x < 286.0 && hpos.y < 276.0) {
+        if (uShowFps != 0) { out_col = draw_fps_hud(out_col, hpos); }
+        if ((uFlags & 8) != 0) { out_col = draw_frametime_graph(out_col, hpos); }
+        if (uMenuOpen != 0) { out_col = draw_menu_hud(out_col, hpos); }
     }
     return out_col;
 }

@@ -109,6 +109,13 @@ pub struct CpuPool {
 
 impl CpuPool {
     pub fn new(n_threads: usize) -> Self {
+        Self::new_with_thread_init(n_threads, None)
+    }
+
+    pub fn new_with_thread_init(
+        n_threads: usize,
+        init_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let n_threads = n_threads.max(1);
         let shared = Arc::new(PoolShared {
             lock: Mutex::new(PoolState { gen: 0, total_chunks: 0, task: None, shutdown: false }),
@@ -119,7 +126,11 @@ impl CpuPool {
         let mut handles = Vec::with_capacity(n_threads.saturating_sub(1));
         for _ in 1..n_threads {
             let sh = Arc::clone(&shared);
+            let hook = init_hook.clone();
             handles.push(std::thread::spawn(move || {
+                if let Some(ref f) = hook {
+                    f();
+                }
                 let mut seen_gen = 0u64;
                 loop {
                     let (task, total) = {
@@ -491,8 +502,19 @@ impl NpuFlowEngine {
         ort_dll: &str,
         vitis_dll: &str,
         model_dir: &std::path::Path,
+        iters_s8: usize,
+        unidir: bool,
+    ) -> Result<Self, String> {
+        Self::new_with_thread_init(ort_dll, vitis_dll, model_dir, iters_s8, unidir, None)
+    }
+
+    pub fn new_with_thread_init(
+        ort_dll: &str,
+        vitis_dll: &str,
+        model_dir: &std::path::Path,
         _iters_s8: usize,
         _unidir: bool,
+        pool_thread_init: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, String> {
         unsafe {
             let lib = Library::new(ort_dll).map_err(|e| format!("LoadLibrary({ort_dll}): {e}"))?;
@@ -515,7 +537,7 @@ impl NpuFlowEngine {
                 sess_enc: ptr::null_mut(),
                 sess_coarse: ptr::null_mut(),
                 sess_ref4: ptr::null_mut(),
-                pool: CpuPool::new(4),
+                pool: CpuPool::new_with_thread_init(4, pool_thread_init),
 
                 x_prev: vec![0.0; 3 * ENC_H * ENC_W],
                 x_curr: vec![0.0; 3 * ENC_H * ENC_W],
