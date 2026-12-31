@@ -80,6 +80,8 @@ pub fn is_ignored_capture_exe(exe_lower: &str) -> bool {
         "powershell.exe",
         "pwsh.exe",
         "conhost.exe",
+        "windowsterminal.exe",
+        "openconsole.exe",
         // ASUS ROG Ally / Flow Z13
         "armourycrate.exe",
         "armourycrate.usersessionhelper.exe",
@@ -247,10 +249,34 @@ pub fn inspect_capturable_foreground_window(own_pid: u32, own_hwnd: HWND) -> Opt
         if bounds.w < 200 || bounds.h < 150 {
             return None;
         }
-        let (pid, exe_lower) = query_window_exe_lower(fg)?;
-        if pid == own_pid || is_ignored_capture_exe(&exe_lower) {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == own_pid {
             return None;
         }
+        let exe_lower = match query_window_exe_lower(fg) {
+            Some((_, exe)) => {
+                if is_ignored_capture_exe(&exe) {
+                    return None;
+                }
+                exe
+            }
+            None => {
+                // Elevated or kernel anti-cheat (EAC/BattlEye/Vanguard) game window where
+                // OpenProcess is denied — still capturable via DWM WGC CreateForWindow!
+                let tag: String = title
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(24)
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if tag.is_empty() {
+                    format!("protected_hwnd_{pid}.exe")
+                } else {
+                    format!("protected_{tag}.exe")
+                }
+            }
+        };
         Some(TargetWindowInfo {
             hwnd: fg,
             exe_lower,

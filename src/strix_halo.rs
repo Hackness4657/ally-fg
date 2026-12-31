@@ -28,8 +28,8 @@ use windows::Win32::Graphics::Direct3D::{
 };
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
 #[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::{
@@ -342,6 +342,9 @@ pub fn create_primary_d3d11_device() -> DxgiDeviceBundle {
             {
                 let dev = dev.unwrap();
                 let ctx = ctx.unwrap();
+                if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
                 let dxgi_dev: IDXGIDevice = dev.cast().unwrap();
                 let _ = dxgi_dev.SetGPUThreadPriority(0);
                 if let Ok(dxgi_dev1) = dev.cast::<IDXGIDevice1>() {
@@ -378,6 +381,9 @@ pub fn create_primary_d3d11_device() -> DxgiDeviceBundle {
         .expect("D3D11CreateDevice failed");
         let dev = dev.unwrap();
         let ctx = ctx.unwrap();
+        if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
         let dxgi_dev: IDXGIDevice = dev.cast().unwrap();
         let _ = dxgi_dev.SetGPUThreadPriority(0);
         if let Ok(dxgi_dev1) = dev.cast::<IDXGIDevice1>() {
