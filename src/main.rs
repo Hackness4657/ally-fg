@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use strix_halo::{
-    compute_target_output_fps, create_primary_d3d11_device, find_vitis_ep_dll, is_vitis_ep_pkg_name,
-    mode_label, pin_current_thread, prepare_npu_dll_environment, query_monitor_refresh_hz,
-    resolve_npu_worker_affinity, MODE_MENU_ORDER,
+    compute_target_output_fps, create_primary_d3d11_device, find_all_vitis_ep_dlls,
+    find_vitis_ep_dll, is_vitis_ep_pkg_name, mode_label, pin_current_thread,
+    prepare_npu_dll_environment, query_monitor_refresh_hz, resolve_npu_worker_affinity,
+    MODE_MENU_ORDER,
 };
 use wgc_capture::{
     find_active_live3d_presenter_hwnd, inspect_capturable_foreground_window,
@@ -32,7 +33,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, CreateWaitableTimerExW, GetCurrentProcess, GetCurrentThread,
@@ -580,19 +581,116 @@ extern "system" {
     fn SetUnhandledExceptionFilter(
         filter: unsafe extern "system" fn(*mut WinExceptionPointers) -> i32,
     ) -> *mut c_void;
+    fn SetStdHandle(nStdHandle: u32, hHandle: *mut c_void) -> i32;
+    fn TerminateProcess(hProcess: *mut c_void, uExitCode: u32) -> i32;
+}
+
+fn read_tail_text(path: &Path, max_chars: usize) -> String {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let trimmed = txt.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
+        trimmed.to_string()
+    } else {
+        chars[chars.len() - max_chars..].iter().collect()
+    }
+}
+
+fn flush_ucrt_stdio() {
+    unsafe {
+        if let Ok(h) = GetModuleHandleW(w!("ucrtbase.dll")) {
+            if let Some(p) = GetProcAddress(h, s!("_flushall")) {
+                let flush_fn: unsafe extern "C" fn() -> i32 = std::mem::transmute(p);
+                let _ = flush_fn();
+            }
+        }
+    }
+}
+
+/// Redirect both Win32 standard handles (`STD_OUTPUT_HANDLE`, `STD_ERROR_HANDLE`) and MSVC UCRT
+/// file descriptors (`fd 1`, `fd 2`) to `native_log_path` so C/C++ DLL output from `onnxruntime.dll`,
+/// `onnxruntime_vitisai_ep.dll`, `vaip_core.dll`, `xrt_core.dll`, and Google glog `LOG(FATAL)` is
+/// captured on disk even when double-clicked as a GUI-subsystem binary with no console.
+fn redirect_native_stdio_to_log(native_log_path: &Path) {
+    use std::os::windows::io::IntoRawHandle;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(native_log_path)
+    else {
+        return;
+    };
+    let raw = file.into_raw_handle();
+    unsafe {
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+        const O_APPEND: i32 = 0x0008;
+        let _ = SetStdHandle(STD_OUTPUT_HANDLE, raw);
+        let _ = SetStdHandle(STD_ERROR_HANDLE, raw);
+
+        let hmod = GetModuleHandleW(w!("ucrtbase.dll"))
+            .or_else(|_| LoadLibraryW(w!("ucrtbase.dll")));
+        if let Ok(h) = hmod {
+            if let (Some(p_open), Some(p_dup2)) = (
+                GetProcAddress(h, s!("_open_osfhandle")),
+                GetProcAddress(h, s!("_dup2")),
+            ) {
+                let open_osf: unsafe extern "C" fn(isize, i32) -> i32 = std::mem::transmute(p_open);
+                let dup2: unsafe extern "C" fn(i32, i32) -> i32 = std::mem::transmute(p_dup2);
+                let fd = open_osf(raw as isize, O_APPEND);
+                if fd >= 0 {
+                    let _ = dup2(fd, 1);
+                    let _ = dup2(fd, 2);
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn sigabrt_crash_handler(_sig: i32) {
+    flush_ucrt_stdio();
+    let dir = app_dir();
+    let native_tail = read_tail_text(&dir.join("ally_fg_native.log"), 900);
+    let last_tail = read_tail_text(&dir.join("ally_fg_last.log"), 600);
+    let mut msg = format!(
+        "Ally FrameGen v{APP_VERSION} aborted inside a native DLL (SIGABRT / glog LOG(FATAL))!\n"
+    );
+    if !native_tail.is_empty() {
+        msg.push_str(&format!("\n--- Native C++/NPU Error (ally_fg_native.log) ---\n{native_tail}\n"));
+    }
+    if !last_tail.is_empty() {
+        msg.push_str(&format!("\n--- Last Startup Step (ally_fg_last.log) ---\n{last_tail}\n"));
+    }
+    msg.push_str("\nTip: If this happened on VitisAI EP 2.1000.81.0 or while Live 3D NPU is running, try launching Ally FrameGen again (auto-rotates EP if an alternate version is installed) or launch Ally FrameGen before Live 3D NPU.");
+    let _ = std::fs::write(dir.join("ally_fg_crash.log"), &msg);
+    show_msg_box("Ally FrameGen — NPU / Native Abort", &msg, true);
+    let _ = TerminateProcess(GetCurrentProcess().0, 3);
 }
 
 unsafe extern "system" fn seh_crash_filter(ep: *mut WinExceptionPointers) -> i32 {
+    flush_ucrt_stdio();
     let (code, addr) = if !ep.is_null() && !(*ep).exception_record.is_null() {
         let rec = &*(*ep).exception_record;
         (rec.exception_code, rec.exception_address as usize)
     } else {
         (0, 0)
     };
-    let msg = format!(
-        "Ally FrameGen v{APP_VERSION} encountered an unhandled native exception!\n\nException Code: 0x{code:08X}\nFault Address: 0x{addr:016X}\n\nNote: If 0xC0000409 / 0xC0000005 happened during NPU init while Live 3D NPU is active, try launching Ally FrameGen before pressing Alt+G in Live 3D NPU.\nSee ally_fg_last.log / ally_fg_crash.log for details."
+    let dir = app_dir();
+    let native_tail = read_tail_text(&dir.join("ally_fg_native.log"), 900);
+    let mut msg = format!(
+        "Ally FrameGen v{APP_VERSION} encountered an unhandled native exception!\n\nException Code: 0x{code:08X}\nFault Address: 0x{addr:016X}\n"
     );
-    let _ = std::fs::write(app_dir().join("ally_fg_crash.log"), &msg);
+    if !native_tail.is_empty() {
+        msg.push_str(&format!("\n--- Native C++/NPU Output ---\n{native_tail}\n"));
+    }
+    msg.push_str("\nSee ally_fg_last.log, ally_fg_native.log, and ally_fg_crash.log for details.");
+    let _ = std::fs::write(dir.join("ally_fg_crash.log"), &msg);
     show_msg_box("Ally FrameGen — Crash Report", &msg, true);
     0 // EXCEPTION_CONTINUE_SEARCH
 }
@@ -605,6 +703,22 @@ fn install_crash_handlers() {
     }));
     unsafe {
         let _ = SetUnhandledExceptionFilter(seh_crash_filter);
+        // Hook MSVC UCRT SIGABRT so glog LOG(FATAL) / abort() inside onnxruntime_vitisai_ep.dll
+        // surfaces the exact native error instead of silently exiting via __fastfail(0xC0000409).
+        let hmod = GetModuleHandleW(w!("ucrtbase.dll"))
+            .or_else(|_| LoadLibraryW(w!("ucrtbase.dll")));
+        if let Ok(h) = hmod {
+            if let Some(p_ab) = GetProcAddress(h, s!("_set_abort_behavior")) {
+                let set_ab: unsafe extern "C" fn(u32, u32) -> u32 = std::mem::transmute(p_ab);
+                let _ = set_ab(0, 0x1 | 0x2); // clear _WRITE_ABORT_MSG | _CALL_REPORTFAULT
+            }
+            if let Some(p_sig) = GetProcAddress(h, s!("signal")) {
+                const SIGABRT: i32 = 22;
+                let sig_fn: unsafe extern "C" fn(i32, unsafe extern "C" fn(i32)) -> usize =
+                    std::mem::transmute(p_sig);
+                let _ = sig_fn(SIGABRT, sigabrt_crash_handler);
+            }
+        }
     }
 }
 
@@ -943,8 +1057,21 @@ fn main() {
     // 1. Pre-flight check for ORT DLL + all 3 DualPyr v4-Fast EPContext models + AMD XDNA 2 VitisAI EP
     let base_dir = app_dir();
     let _ = std::env::set_current_dir(&base_dir);
+    redirect_native_stdio_to_log(&base_dir.join("ally_fg_native.log"));
     let ort_dll = find_ort_dll(&base_dir);
-    let vitis_dll = find_vitis_ep_dll(&base_dir);
+    let mut vitis_candidates = find_all_vitis_ep_dlls(&base_dir);
+    let pending_marker = base_dir.join("ally_fg_init_pending.txt");
+    if let Ok(prev_ep) = std::fs::read_to_string(&pending_marker) {
+        let prev_ep = prev_ep.trim();
+        if !prev_ep.is_empty() && vitis_candidates.len() > 1 {
+            if let Some(pos) = vitis_candidates.iter().position(|p| p.eq_ignore_ascii_case(prev_ep)) {
+                let crashed_ep = vitis_candidates.remove(pos);
+                vitis_candidates.push(crashed_ep);
+                logln!("[NPU] Previous launch aborted during init with [{prev_ep}] -> auto-rotating to alternate VitisAI EP!");
+            }
+        }
+    }
+    let vitis_dll = vitis_candidates.first().cloned().unwrap_or_else(|| find_vitis_ep_dll(&base_dir));
     let mut missing_files = Vec::new();
     if !Path::new(&ort_dll).exists() { missing_files.push("onnxruntime.dll"); }
     for &mf in &DUALPYR_MODEL_FILES {
@@ -974,8 +1101,24 @@ fn main() {
 
     prepare_npu_dll_environment(&base_dir, &ort_dll, &vitis_dll);
     let (npu_ccd_mask, cpu_topo_msg) = resolve_npu_worker_affinity();
-    logln!("[NPU] Auto-discovered VitisAI EP: {vitis_dll}");
+    logln!("[NPU] Auto-discovered VitisAI EP ({} candidate(s)): {vitis_dll}", vitis_candidates.len());
+    for (idx, cand) in vitis_candidates.iter().enumerate() {
+        logln!("[NPU]   candidate[{}]: {cand}", idx);
+    }
+    let model_sizes: Vec<String> = DUALPYR_MODEL_FILES
+        .iter()
+        .map(|mf| {
+            let sz = std::fs::metadata(base_dir.join(mf)).map(|m| m.len()).unwrap_or(0);
+            format!("{mf}={sz}B")
+        })
+        .collect();
+    logln!(
+        "[NPU] Models: {} | Live3DActive={}",
+        model_sizes.join(", "),
+        find_active_live3d_presenter_hwnd().is_some()
+    );
     logln!("[CPU] {cpu_topo_msg}");
+    let _ = std::fs::write(&pending_marker, &vitis_dll);
 
     let (tx_in, rx_in) = mpsc::sync_channel::<(u64, u64, Vec<u8>, Vec<u16>)>(1);
     let (tx_out, rx_out) = mpsc::sync_channel::<NpuResult>(1);
@@ -1067,9 +1210,11 @@ fn main() {
 
     match rx_init.recv() {
         Ok(Ok(init_s)) => {
+            let _ = std::fs::remove_file(&pending_marker);
             logln!("[NPU] AllyFG-DualPyr v4-Fast (3 EPContext=1 calls, 384x256 -> 192x128 PixelShuffle + 1-pass 4-tap) ready in {init_s:.2}s!");
         }
         Ok(Err(err)) => {
+            let _ = std::fs::remove_file(&pending_marker);
             logln!("[Ally FrameGen] Startup error: {err}");
             show_msg_box("Ally FrameGen DualPyr — Startup Error", &format!("Failed to initialize AMD XDNA 2 NPU engine:\n\n{err}"), true);
             return;
