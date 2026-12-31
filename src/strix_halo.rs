@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-use windows::core::{Interface, PCWSTR};
+use windows::core::{s, w, Interface, PCWSTR};
 #[cfg(windows)]
 use windows::Win32::Foundation::HWND;
 #[cfg(windows)]
@@ -41,6 +41,8 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
     MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
+#[cfg(windows)]
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 #[cfg(windows)]
 use windows::Win32::System::SystemInformation::{
     GetLogicalProcessorInformationEx, RelationCache, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
@@ -465,7 +467,7 @@ pub fn find_vitis_dll_in_dir(dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-fn discover_ryzen_ai_sdk_vitis_dll() -> Option<PathBuf> {
+fn discover_ryzen_ai_sdk_vitis_dlls() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(env_root) = std::env::var("RYZEN_AI_INSTALLATION_PATH") {
         let p = PathBuf::from(env_root.trim());
@@ -495,19 +497,22 @@ fn discover_ryzen_ai_sdk_vitis_dll() -> Option<PathBuf> {
         }
     }
 
+    let mut out = Vec::new();
     for root in roots {
         for sub in ["deployment", "voe-4.0-win_amd64", "onnxruntime\\bin", ""] {
             let dir = if sub.is_empty() { root.clone() } else { root.join(sub) };
             if let Some(dll) = find_vitis_dll_in_dir(&dir) {
-                return Some(dll);
+                if !out.contains(&dll) {
+                    out.push(dll);
+                }
             }
         }
     }
-    None
+    out
 }
 
 #[cfg(windows)]
-fn query_appx_vitis_ep(all_users: bool) -> Option<String> {
+fn query_appx_vitis_eps(all_users: bool) -> Vec<String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
     let cmd = if all_users {
@@ -515,40 +520,53 @@ fn query_appx_vitis_ep(all_users: bool) -> Option<String> {
     } else {
         "Get-AppxPackage | Where-Object { $_.Name -like '*WinML.AMD.NPU*' -or $_.Name -like '*VitisAI*' } | Sort-Object { [version]$_.Version } -Descending | ForEach-Object { $_.InstallLocation }"
     };
-    let out = std::process::Command::new("powershell")
+    let Ok(out) = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", cmd])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .ok()?;
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let loc = line.trim();
         if loc.is_empty() {
             continue;
         }
         if let Some(dll) = find_vitis_dll_in_dir(Path::new(loc)) {
-            return Some(dll.to_string_lossy().into_owned());
+            let s = dll.to_string_lossy().into_owned();
+            if !found.iter().any(|x: &String| x.eq_ignore_ascii_case(&s)) {
+                found.push(s);
+            }
         }
     }
-    None
+    found
 }
 
 #[cfg(not(windows))]
-fn query_appx_vitis_ep(_all_users: bool) -> Option<String> {
-    None
+fn query_appx_vitis_eps(_all_users: bool) -> Vec<String> {
+    Vec::new()
 }
 
-pub fn find_vitis_ep_dll(base_dir: &Path) -> String {
+pub fn find_all_vitis_ep_dlls(base_dir: &Path) -> Vec<String> {
+    fn push_unique(found: &mut Vec<String>, s: String) {
+        if !s.is_empty() && !found.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+            found.push(s);
+        }
+    }
+    let mut found: Vec<String> = Vec::new();
+
     if let Ok(env_path) = std::env::var("ALLY_FG_VITIS_EP") {
         let p = PathBuf::from(env_path.trim());
         if p.exists() {
-            return p.to_string_lossy().into_owned();
+            push_unique(&mut found, p.to_string_lossy().into_owned());
         }
     }
     if let Some(local) = find_vitis_dll_in_dir(base_dir) {
-        return local.to_string_lossy().into_owned();
+        push_unique(&mut found, local.to_string_lossy().into_owned());
     }
-    if let Some(dll) = query_appx_vitis_ep(false) {
-        return dll;
+    for dll in query_appx_vitis_eps(false) {
+        push_unique(&mut found, dll);
     }
     if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\WindowsApps") {
         let mut matches: Vec<PathBuf> = entries
@@ -572,26 +590,61 @@ pub fn find_vitis_ep_dll(base_dir: &Path) -> String {
         });
         for dir in matches.into_iter().rev() {
             if let Some(dll) = find_vitis_dll_in_dir(&dir) {
-                return dll.to_string_lossy().into_owned();
+                push_unique(&mut found, dll.to_string_lossy().into_owned());
             }
         }
     }
-    if let Some(dll) = query_appx_vitis_ep(true) {
-        return dll;
+    if found.is_empty() {
+        for dll in query_appx_vitis_eps(true) {
+            push_unique(&mut found, dll);
+        }
     }
-    if let Some(rai_dll) = discover_ryzen_ai_sdk_vitis_dll() {
-        return rai_dll.to_string_lossy().into_owned();
+    for rai_dll in discover_ryzen_ai_sdk_vitis_dlls() {
+        push_unique(&mut found, rai_dll.to_string_lossy().into_owned());
     }
-    r"C:\Program Files\WindowsApps\Microsoft.WinML.AMD.NPU.EP.Framework.2_2.1000.81.0_x64__8wekyb3d8bbwe\ExecutionProvider\onnxruntime_vitisai_ep.dll".to_string()
+    found
 }
 
-/// Apply WinML VitisAI EP 2.x residency-controller crash guard (`WindowsAppSDK#7027`) and
-/// prepend ONNX Runtime + VitisAI EP directories to `PATH` so transitive dependencies
-/// (`onnxruntime_providers_shared.dll`, `vaip_core.dll`, `xrt_core.dll`) resolve cleanly on
-/// Ryzen AI Max+ 395 handhelds without `WinError 1114` / `ERROR_MOD_NOT_FOUND`.
+pub fn find_vitis_ep_dll(base_dir: &Path) -> String {
+    find_all_vitis_ep_dlls(base_dir).into_iter().next().unwrap_or_else(|| {
+        r"C:\Program Files\WindowsApps\Microsoft.WinML.AMD.NPU.EP.Framework.2_2.1000.81.0_x64__8wekyb3d8bbwe\ExecutionProvider\onnxruntime_vitisai_ep.dll".to_string()
+    })
+}
+
+/// Set an environment variable in BOTH the Win32 process block (`std::env::set_var` /
+/// `SetEnvironmentVariableW`) AND the MSVC Universal CRT `_environ` table (`ucrtbase!_wputenv_s`).
+///
+/// Rust's `std::env::set_var` only updates Win32 `SetEnvironmentVariableW`, which is invisible
+/// to C/C++ `std::getenv()` inside dynamically linked MSVC DLLs (`onnxruntime_vitisai_ep.dll`,
+/// `waic_mlir.dll`, `xrt_core.dll`, glog). Calling `_wputenv_s` keeps both worlds synchronized.
+pub fn set_process_env_var(key: &str, val: &str) {
+    std::env::set_var(key, val);
+    #[cfg(windows)]
+    unsafe {
+        type WPutEnvS = unsafe extern "C" fn(*const u16, *const u16) -> i32;
+        let hmod = GetModuleHandleW(w!("ucrtbase.dll"))
+            .or_else(|_| LoadLibraryW(w!("ucrtbase.dll")));
+        if let Ok(h) = hmod {
+            if let Some(p) = GetProcAddress(h, s!("_wputenv_s")) {
+                let func: WPutEnvS = std::mem::transmute(p);
+                let kw: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+                let vw: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = func(kw.as_ptr(), vw.as_ptr());
+            }
+        }
+    }
+}
+
+/// Apply WinML VitisAI EP 2.x residency-controller crash guard (`WindowsAppSDK#7027`), enable
+/// glog stderr output so native `LOG(FATAL)` diagnostics are captured, and prepend ONNX Runtime
+/// + VitisAI EP directories to `PATH` so transitive dependencies (`onnxruntime_providers_shared.dll`,
+/// `vaip_core.dll`, `xrt_core.dll`) resolve cleanly on Ryzen AI Max+ 395 handhelds.
 pub fn prepare_npu_dll_environment(base_dir: &Path, ort_dll: &str, vitis_dll: &str) {
-    if std::env::var_os("Runtime.disable_residency_controller").is_none() {
-        std::env::set_var("Runtime.disable_residency_controller", "false");
+    let residency_val = std::env::var("Runtime.disable_residency_controller")
+        .unwrap_or_else(|_| "false".to_string());
+    set_process_env_var("Runtime.disable_residency_controller", &residency_val);
+    if std::env::var_os("GLOG_logtostderr").is_none() {
+        set_process_env_var("GLOG_logtostderr", "1");
     }
 
     let mut add_dirs: Vec<PathBuf> = Vec::new();
@@ -643,7 +696,7 @@ pub fn prepare_npu_dll_environment(base_dir: &Path, ort_dll: &str, vitis_dll: &s
             } else {
                 format!("{};{cur_path}", prefix_parts.join(";"))
             };
-            std::env::set_var("PATH", joined);
+            set_process_env_var("PATH", &joined);
         }
     }
 }
