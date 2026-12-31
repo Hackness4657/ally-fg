@@ -46,12 +46,20 @@ VSOut vs_main(uint id : SV_VertexID) {
 }
 
 float4 ps_downscale(VSOut i) : SV_TARGET {
-    float2 d = float2(0.25 / 384.0, 0.25 / 256.0);
-    float4 c = t0.Sample(samp, i.uv + float2(-d.x, -d.y))
-             + t0.Sample(samp, i.uv + float2( d.x, -d.y))
-             + t0.Sample(samp, i.uv + float2(-d.x,  d.y))
-             + t0.Sample(samp, i.uv + float2( d.x,  d.y));
-    return c * 0.25;
+    // 16-tap (4x4 hardware bilinear = 64-texel area integration) anti-aliased downscale:
+    // At 4K (3840x2160 -> 384x256, 10x8.44 decimation), a 4-tap filter misses 80% of pixels,
+    // causing 1-2px floating nameplates and hair edges to flicker/vanish in the NPU encoder.
+    static const float OFFS[4] = {-0.375, -0.125, 0.125, 0.375};
+    float2 step_uv = float2(1.0 / 384.0, 1.0 / 256.0);
+    float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+    [unroll]
+    for (int ry = 0; ry < 4; ++ry) {
+        [unroll]
+        for (int rx = 0; rx < 4; ++rx) {
+            acc += t0.Sample(samp, i.uv + float2(OFFS[rx], OFFS[ry]) * step_uv);
+        }
+    }
+    return acc * (1.0 / 16.0);
 }
 
 // =========================================================================
@@ -336,12 +344,87 @@ float4 ps_extrap(VSOut i) : SV_TARGET {
 }
 
 // =========================================================================
-// SINGLE-PASS FULL-RES 4-TAP DUAL-LAYER COMPOSITE (EXACT composite_4tap!)
-// Native RDNA 3.5 FP16 (min16float) + RGBA16F + wave-coherent tap skipping:
-// Since c_logits is 192x128 (each texel = 10x8.4 full-res pixels), whole GPU
-// waves share the same branch -> skips ~50% of 1080p fetches with ZERO loss!
-// Plus 1:1 thin static HUD / crosshair lock & ghost-copy killer (from v0.4.4).
+// SINGLE-PASS FULL-RES 4-TAP DUAL-LAYER COMPOSITE (4K Disocclusion-Hardened)
+// - Applies thin static HUD / crosshair ghost-copy killer on BOTH Layer A and Layer B.
+// - Photometric Disocclusion Anti-Black-Tail Rejection: at 4K (3840x2160), 192x128 c_logits
+//   spans 20x17 px per cell; when t0 and t1 hit distinct objects (e.g. dark clothes 0.05
+//   over light stone floor 0.58, or moving floating nameplates), decisively suppresses the
+//   occluded/losing tap instead of semi-transparently smearing dark tails.
+// - Consistency-Weighted Dominant Layer Selection: prevents Layer A and Layer B from stacking
+//   2-4 staggered ghost copies of fast-moving 4K floating text.
 // =========================================================================
+void eval_layer_2tap(
+    float2 uv,
+    float4 fl,
+    float s0,
+    float s1,
+    float w0_in,
+    float w1_in,
+    float alpha,
+    out float3 layer_col,
+    out float layer_w,
+    out float layer_err
+) {
+    float2 uv0 = saturate(uv + fl.xy * AB_UV_SCALE * s0);
+    float2 uv1 = saturate(uv + fl.zw * AB_UV_SCALE * s1);
+    bool u0 = (w0_in > 0.004);
+    bool u1 = (w1_in > 0.004);
+    float3 c0 = u0 ? t0.SampleLevel(samp, uv0, 0).rgb : float3(0.0, 0.0, 0.0);
+    float3 c1 = u1 ? t1.SampleLevel(samp, uv1, 0).rgb : float3(0.0, 0.0, 0.0);
+    float w0 = u0 ? w0_in : 0.0;
+    float w1 = u1 ? w1_in : 0.0;
+    float derr = 0.0;
+
+    if (u0 && u1) {
+        float3 dv = abs(c0 - c1);
+        derr = max(max(dv.r, dv.g), dv.b) * 0.55 + (dv.r + dv.g + dv.b) * (0.45 / 3.0);
+
+        // 1. Thin static crosshair / UI ghost-copy killer
+        if (derr > 0.055) {
+            float eg = saturate((derr - 0.055) * 20.0);
+            float3 s0_t1 = t1.SampleLevel(samp, uv0, 0).rgb;
+            float3 s1_t0 = t0.SampleLevel(samp, uv1, 0).rgb;
+            float3 d0_c  = td0.SampleLevel(samp, uv0, 0).rgb;
+            float3 d1_c  = td1.SampleLevel(samp, uv1, 0).rgb;
+            float3 ea0v = abs(c0 - s0_t1); float e0 = (ea0v.r + ea0v.g + ea0v.b) * 0.3333333;
+            float3 ea1v = abs(c1 - s1_t0); float e1 = (ea1v.r + ea1v.g + ea1v.b) * 0.3333333;
+            float3 hf0v = abs(c0 - d0_c);  float hf0 = (hf0v.r + hf0v.g + hf0v.b) * 0.3333333;
+            float3 hf1v = abs(c1 - d1_c);  float hf1 = (hf1v.r + hf1v.g + hf1v.b) * 0.3333333;
+            float g0 = saturate((0.055 - e0) * 25.0) * saturate((hf0 - 0.055) * 14.0) * eg;
+            float g1 = saturate((0.055 - e1) * 25.0) * saturate((hf1 - 0.055) * 14.0) * eg;
+            w0 *= (1.0 - g0);
+            w1 *= (1.0 - g1);
+        }
+
+        // 2. 4K Disocclusion Anti-Black-Tail & Moving-Text De-Ghosting
+        if (derr > 0.065) {
+            float mismatch = saturate((derr - 0.065) * 7.5);
+            float wsum = max(w0 + w1, 1e-4);
+            float luma0 = dot(c0, float3(0.299, 0.587, 0.114));
+            float luma1 = dot(c1, float3(0.299, 0.587, 0.114));
+            // Symmetric dark-occluder wake tie-breaker: favors uncovered lighter ground over
+            // dark silhouette shadow at BOTH trailing (luma1 > luma0) and leading (luma0 > luma1) wakes
+            // when 192x128 bilinear logits cross near 50/50.
+            float dark_tail_tie = clamp((luma1 - luma0) * 0.18, -0.045, 0.045);
+            float time_tie = (alpha >= 0.5) ? 0.025 : -0.025;
+            float raw_diff = (w1 - w0) / wsum;
+            float pref = clamp(raw_diff * 4.6 + dark_tail_tie + time_tie, -1.0, 1.0);
+            float min_sharp = saturate((derr - 0.16) * 4.0) * 0.86;
+            float eff_pref = (pref >= 0.0) ? max(pref, min_sharp) : min(pref, -min_sharp);
+            float suppress = mismatch * abs(eff_pref) * 0.96;
+            if (eff_pref >= 0.0) {
+                w0 *= (1.0 - suppress);
+            } else {
+                w1 *= (1.0 - suppress);
+            }
+        }
+    }
+
+    layer_w = w0 + w1;
+    layer_col = (layer_w > 1e-4) ? ((c0 * w0 + c1 * w1) / layer_w) : c1;
+    layer_err = derr;
+}
+
 float4 ps_dualpyr_4tap(VSOut i) : SV_TARGET {
     bool fg_on = (uFlags & 2) != 0;
     bool raw_side = (!fg_on) || (uSplit != 0 && i.uv.x > 0.5);
@@ -349,72 +432,64 @@ float4 ps_dualpyr_4tap(VSOut i) : SV_TARGET {
     if (raw_side) {
         out_col = t1.Sample(samp, i.uv).rgb;
     } else {
-        min16float4 lg = (min16float4)t4.SampleLevel(samp, i.uv, 0) * min16float(SOFTMAX_TEMP);
-        min16float mx = max(max(lg.x, lg.y), max(lg.z, lg.w));
-        min16float4 e = exp(lg - mx);
+        float4 lg = t4.SampleLevel(samp, i.uv, 0) * SOFTMAX_TEMP;
+        float mx = max(max(lg.x, lg.y), max(lg.z, lg.w));
+        float4 e = exp(lg - mx);
 
-        min16float a = (min16float)uAlpha;
-        min16float om_a = min16float(1.0) - a;
-        min16float w0a = e.x * om_a;
-        min16float w1a = e.y * a;
-        min16float w0b = e.z * om_a;
-        min16float w1b = e.w * a;
-        min16float inv_sum = min16float(1.0) / max(w0a + w1a + w0b + w1b, min16float(1e-4));
+        float a = uAlpha;
+        float om_a = 1.0 - a;
+        float w0a = e.x * om_a;
+        float w1a = e.y * a;
+        float w0b = e.z * om_a;
+        float w1b = e.w * a;
+        float inv_sum = 1.0 / max(w0a + w1a + w0b + w1b, 1e-4);
         w0a *= inv_sum; w1a *= inv_sum;
         w0b *= inv_sum; w1b *= inv_sum;
 
         float s0 = 2.0 * uAlpha;
         float s1 = 2.0 * (1.0 - uAlpha);
 
-        min16float3 acc = min16float3(0.0, 0.0, 0.0);
-        min16float w_acc = min16float(0.0);
-
-        if (w0a + w1a > min16float(0.005)) {
+        float3 colA = float3(0.0, 0.0, 0.0);
+        float wA = 0.0;
+        float errA = 1.0;
+        if (w0a + w1a > 0.004) {
             float4 flA = t2.SampleLevel(samp, i.uv, 0);
-            float2 uv0a = saturate(i.uv + flA.xy * AB_UV_SCALE * s0);
-            float2 uv1a = saturate(i.uv + flA.zw * AB_UV_SCALE * s1);
-            bool u0 = (w0a > min16float(0.005));
-            bool u1 = (w1a > min16float(0.005));
-            min16float3 c0a = u0 ? (min16float3)t0.SampleLevel(samp, uv0a, 0).rgb : min16float3(0.0, 0.0, 0.0);
-            min16float3 c1a = u1 ? (min16float3)t1.SampleLevel(samp, uv1a, 0).rgb : min16float3(0.0, 0.0, 0.0);
-            min16float wa0 = u0 ? w0a : min16float(0.0);
-            min16float wa1 = u1 ? w1a : min16float(0.0);
-            // Thin static crosshair/HUD ghost-copy killer (only on ~5% mismatched pixels!)
-            if (u0 && u1) {
-                min16float3 dv = abs(c0a - c1a);
-                min16float derr = (dv.r + dv.g + dv.b) * min16float(0.3333333);
-                if (derr > min16float(0.06)) {
-                    min16float eg = saturate((derr - min16float(0.06)) * min16float(20.0));
-                    min16float3 s0_t1 = (min16float3)t1.SampleLevel(samp, uv0a, 0).rgb;
-                    min16float3 s1_t0 = (min16float3)t0.SampleLevel(samp, uv1a, 0).rgb;
-                    min16float3 d0_c  = (min16float3)td0.SampleLevel(samp, uv0a, 0).rgb;
-                    min16float3 d1_c  = (min16float3)td1.SampleLevel(samp, uv1a, 0).rgb;
-                    min16float3 ea0v = abs(c0a - s0_t1); min16float e0 = (ea0v.r + ea0v.g + ea0v.b) * min16float(0.3333333);
-                    min16float3 ea1v = abs(c1a - s1_t0); min16float e1 = (ea1v.r + ea1v.g + ea1v.b) * min16float(0.3333333);
-                    min16float3 hf0v = abs(c0a - d0_c);  min16float hf0 = (hf0v.r + hf0v.g + hf0v.b) * min16float(0.3333333);
-                    min16float3 hf1v = abs(c1a - d1_c);  min16float hf1 = (hf1v.r + hf1v.g + hf1v.b) * min16float(0.3333333);
-                    min16float g0 = saturate((min16float(0.055) - e0) * min16float(25.0)) * saturate((hf0 - min16float(0.055)) * min16float(14.0)) * eg;
-                    min16float g1 = saturate((min16float(0.055) - e1) * min16float(25.0)) * saturate((hf1 - min16float(0.055)) * min16float(14.0)) * eg;
-                    wa0 *= (min16float(1.0) - g0);
-                    wa1 *= (min16float(1.0) - g1);
+            eval_layer_2tap(i.uv, flA, s0, s1, w0a, w1a, a, colA, wA, errA);
+        }
+
+        float3 colB = float3(0.0, 0.0, 0.0);
+        float wB = 0.0;
+        float errB = 1.0;
+        if (w0b + w1b > 0.004) {
+            float4 flB = t3.SampleLevel(samp, i.uv, 0);
+            eval_layer_2tap(i.uv, flB, s0, s1, w0b, w1b, a, colB, wB, errB);
+        }
+
+        // Consistency-Weighted Dominant Layer Selection:
+        // When Layer A and Layer B land on different colors (e.g. background stone vs moving
+        // character/floating nameplate), reward the layer whose t0/t1 warp actually matched!
+        if (wA > 1e-4 && wB > 1e-4) {
+            float3 ldv = abs(colA - colB);
+            float ldiff = max(max(ldv.r, ldv.g), ldv.b) * 0.55 + (ldv.r + ldv.g + ldv.b) * (0.45 / 3.0);
+            if (ldiff > 0.055) {
+                float lmismatch = saturate((ldiff - 0.055) * 7.5);
+                float scA = wA / (0.04 + errA * 2.5);
+                float scB = wB / (0.04 + errB * 2.5);
+                float scSum = max(scA + scB, 1e-4);
+                float lpref = clamp(((scB - scA) / scSum) * 4.5, -1.0, 1.0);
+                float lmin = saturate((ldiff - 0.14) * 4.0) * 0.88;
+                float leff = (lpref >= 0.0) ? max(lpref, lmin) : min(lpref, -lmin);
+                float lsup = lmismatch * abs(leff) * 0.96;
+                if (leff >= 0.0) {
+                    wA *= (1.0 - lsup);
+                } else {
+                    wB *= (1.0 - lsup);
                 }
             }
-            acc += c0a * wa0 + c1a * wa1;
-            w_acc += wa0 + wa1;
-        }
-        if (w0b + w1b > min16float(0.005)) {
-            float4 flB = t3.SampleLevel(samp, i.uv, 0);
-            if (w0b > min16float(0.005)) {
-                acc += (min16float3)t0.SampleLevel(samp, saturate(i.uv + flB.xy * AB_UV_SCALE * s0), 0).rgb * w0b;
-                w_acc += w0b;
-            }
-            if (w1b > min16float(0.005)) {
-                acc += (min16float3)t1.SampleLevel(samp, saturate(i.uv + flB.zw * AB_UV_SCALE * s1), 0).rgb * w1b;
-                w_acc += w1b;
-            }
         }
 
-        out_col = (w_acc > min16float(1e-4)) ? float3(acc / w_acc) : t1.SampleLevel(samp, i.uv, 0).rgb;
+        float w_tot = wA + wB;
+        out_col = (w_tot > 1e-4) ? ((colA * wA + colB * wB) / w_tot) : t1.SampleLevel(samp, i.uv, 0).rgb;
         out_col = lock_thin_static_hud(out_col, i.uv);
     }
     return float4(apply_overlay(out_col, i.pos.xy), 1.0);

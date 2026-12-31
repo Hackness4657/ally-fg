@@ -1125,6 +1125,8 @@ fn main() {
     let (tx_init, rx_init) = mpsc::sync_channel::<Result<f64, String>>(1);
     let npu_event = unsafe { CreateEventW(None, false, false, None).ok() };
     let npu_event_raw: isize = npu_event.map(|h| h.0 as isize).unwrap_or(0);
+    let wgc_event = unsafe { CreateEventW(None, false, false, None).ok() };
+    let wgc_event_raw: isize = wgc_event.map(|h| h.0 as isize).unwrap_or(0);
 
     let model_dir_worker = base_dir.clone();
     let worker_log = Arc::clone(&shared_log);
@@ -1454,7 +1456,9 @@ fn main() {
     let mut fallback_qpc: f64 = 0.0;
     let mut active_id_b: u64 = 0;
     let mut ema_pipe_s: f64 = 0.015;
+    let mut ema_pipe_jitter_s: f64 = 0.003;
     let mut lag_d_s: f64 = 0.038;
+    let mut cadence_trim_s: f64 = 0.0;
     let mut lag_ramp: f64 = 1.0;
     let mut ramp_dir: i8 = 0;
     let mut has_uploaded_flow: bool = false;
@@ -1559,19 +1563,31 @@ fn main() {
         CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0x001F0003).ok()
     };
 
-    let sleep_hr = |dur: Duration, wake_on_npu: bool| {
+    let sleep_hr = |dur: Duration, wake_on_npu: bool, wake_on_wgc: bool| {
         if let Some(h) = hi_timer {
             let due_100ns = -((dur.as_nanos() / 100).max(1) as i64);
             unsafe {
                 if SetWaitableTimer(h, &due_100ns, 0, None, None, false).is_ok() {
+                    let mut handles = [HANDLE::default(); 3];
+                    let mut count = 1usize;
+                    handles[0] = h;
                     if wake_on_npu {
                         if let Some(ev) = npu_event {
-                            let handles = [h, ev];
-                            WaitForMultipleObjects(&handles, false, INFINITE);
-                            return;
+                            handles[count] = ev;
+                            count += 1;
                         }
                     }
-                    WaitForSingleObject(h, INFINITE);
+                    if wake_on_wgc {
+                        if let Some(ev) = wgc_event {
+                            handles[count] = ev;
+                            count += 1;
+                        }
+                    }
+                    if count > 1 {
+                        WaitForMultipleObjects(&handles[..count], false, INFINITE);
+                    } else {
+                        WaitForSingleObject(h, INFINITE);
+                    }
                     return;
                 }
             }
@@ -1695,7 +1711,7 @@ fn main() {
                 {
                     wgc_last_attach_try = Instant::now();
                     wgc_cap = None;
-                    match WgcWindowCapture::new(&device, fg_info.hwnd) {
+                    match WgcWindowCapture::new(&device, fg_info.hwnd, wgc_event_raw) {
                         Ok(new_wgc) => {
                             wgc_target_hwnd = fg_info.hwnd;
                             wgc_cap = Some(new_wgc);
@@ -1750,6 +1766,7 @@ fn main() {
                                 has_uploaded_flow = false;
                                 active_id_b = 0;
                                 has_prev_p = false;
+                                cadence_trim_s = 0.0;
                                 monitor_hz = query_monitor_refresh_hz(wgc_target_hwnd);
                                 logln!(
                                     "[WGC] Locked onto [{}] ({}x{} @ {},{}, {}Hz) — WDA_NONE Live 3D Capturable!",
@@ -1786,6 +1803,7 @@ fn main() {
                     has_uploaded_flow = false;
                     active_id_b = 0;
                     has_prev_p = false;
+                    cadence_trim_s = 0.0;
                     if !menu_open && window_shown {
                         window_shown = false;
                         unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
@@ -1899,6 +1917,7 @@ fn main() {
                         stage_pending = [false; 2];
                         flow_slots = [FlowSlot::default(); 2];
                         has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
+                        cadence_trim_s = 0.0;
                         unsafe {
                             if !menu_open { let _ = ShowWindow(hwnd, SW_HIDE); }
                         }
@@ -1957,6 +1976,7 @@ fn main() {
                 has_uploaded_flow = false;
                 active_id_b = 0;
                 has_prev_p = false;
+                cadence_trim_s = 0.0;
                 warmup_frames = 2;
 
                 if live3d_cap_on {
@@ -2088,6 +2108,7 @@ fn main() {
                                         has_uploaded_flow = false;
                                         active_id_b = 0;
                                         has_prev_p = false;
+                                        cadence_trim_s = 0.0;
                                     }
                                     Err(err) => {
                                         logln!("[WGC] Frame resize failed ({cw}x{ch}): {err}");
@@ -2137,6 +2158,7 @@ fn main() {
                 has_uploaded_flow = false;
                 active_id_b = 0;
                 has_prev_p = false;
+                cadence_trim_s = 0.0;
                 if !menu_open && window_shown {
                     window_shown = false;
                     unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
@@ -2184,6 +2206,7 @@ fn main() {
                                         capture_gen = capture_gen.wrapping_add(1);
                                         stage_pending = [false; 2]; flow_slots = [FlowSlot::default(); 2];
                                         has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
+                                        cadence_trim_s = 0.0;
                                     }
                                     Err(err) => {
                                         logln!("[DX11] Resolution resize failed ({}x{}): {err}", sd.Width, sd.Height);
@@ -2215,6 +2238,7 @@ fn main() {
                         capture_gen = capture_gen.wrapping_add(1);
                         stage_pending = [false; 2]; flow_slots = [FlowSlot::default(); 2];
                         has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
+                        cadence_trim_s = 0.0;
                         std::thread::sleep(Duration::from_millis(250));
                         if let Some((new_dup, nx, ny, nw, nh)) = open_dxgi_duplication(&adapter, output_index, &device) {
                             overlay_x = nx;
@@ -2273,6 +2297,7 @@ fn main() {
                 stage_pending = [false; 2];
                 flow_slots = [FlowSlot::default(); 2];
                 active_id_b = 0; has_prev_p = false;
+                cadence_trim_s = 0.0;
                 next_adaptive_tick = now;
             } else {
                 let dt = raw_dt.clamp(0.004, 0.100);
@@ -2437,9 +2462,16 @@ fn main() {
                             active_id_b = res.pair_b;
                             let max_pipe_clamp = if live3d_presenter_hwnd.is_some() { 0.130 } else { 0.100 };
                             let pipe_s = (qpc_now_s() - ring_qpc_s[sb]).clamp(0.005, max_pipe_clamp);
+                            let jitter = (pipe_s - ema_pipe_s).abs();
                             ema_pipe_s = ema_pipe_s * 0.85 + pipe_s * 0.15;
-                            let target_d = (ema_dt_s + ema_pipe_s + 0.002).clamp(0.015, 0.180);
-                            lag_d_s = if has_uploaded_flow { lag_d_s * 0.95 + target_d * 0.05 } else { target_d };
+                            ema_pipe_jitter_s = ema_pipe_jitter_s * 0.85 + jitter * 0.15;
+                            let safety_s = if live3d_cap_on {
+                                (0.0045 + ema_pipe_jitter_s * 2.2).clamp(0.0045, 0.016)
+                            } else {
+                                (0.0025 + ema_pipe_jitter_s * 1.6).clamp(0.0025, 0.012)
+                            };
+                            let target_d = (ema_dt_s + ema_pipe_s + safety_s).clamp(0.015, 0.180);
+                            lag_d_s = if has_uploaded_flow { lag_d_s * 0.94 + target_d * 0.06 } else { target_d };
                             has_uploaded_flow = true;
                         }
                     }
@@ -2503,10 +2535,10 @@ fn main() {
             }
         }
 
-        // Unified Fractional-Clock Pacing (120–165+ Hz) & 1-Pass 4-Tap Present
+        // Unified Fractional-Clock Pacing (60–165+ Hz) & 1-Pass 4-Tap Present
         let can_present = warmup_frames == 0 && (has_uploaded_flow || menu_open || !active || real_frames > 0);
         if can_present {
-            let max_base_clamp = max_fps_override.unwrap_or_else(|| (monitor_hz as f64).clamp(120.0, 240.0));
+            let max_base_clamp = max_fps_override.unwrap_or_else(|| (monitor_hz as f64).clamp(60.0, 240.0));
             let base_fps = (1.0 / ema_dt_s).clamp(12.0, max_base_clamp);
             let static_throttle = active
                 && is_idle_static
@@ -2546,7 +2578,7 @@ fn main() {
                 }
 
                 let now_s = qpc_now_s();
-                let eff_lag = lag_d_s * lag_ramp;
+                let eff_lag = (lag_d_s + cadence_trim_s).max(0.012) * lag_ramp;
                 let s_now = now_s - eff_lag;
                 let n_slots = if use_two_slots { 2 } else { 1 };
                 let mut alive: [bool; 2] = [false; 2];
@@ -2621,16 +2653,63 @@ fn main() {
                     last_disp_flow_slot = fi;
                     let fs = flow_slots[fi];
                     let span = (fs.qpc_b - fs.qpc_a).max(0.0);
-                    let a = if span > 0.003 && span < 0.140 {
+                    let valid_span = span > 0.003 && span < 0.140;
+                    let raw_a = if valid_span {
                         if s_now < fs.qpc_a { mot_early_clamps += 1; }
-                        ((s_now - fs.qpc_a) / span).clamp(0.0, 1.0) as f32
-                    } else { 1.0 };
-                    let mut m = if !active || is_idle_static || fs.scene_cut || a >= 0.96 {
-                        1
-                    } else if a <= 0.04 {
-                        2
+                        ((s_now - fs.qpc_a) / span).clamp(0.0, 1.0)
                     } else {
-                        0
+                        1.0
+                    };
+                    let mult_ratio = if valid_span { target_fps * span } else { 1.0 };
+                    let is_2x_cadence = valid_span
+                        && active
+                        && !is_idle_static
+                        && !fs.scene_cut
+                        && ramp_dir == 0
+                        && (1.82..=2.18).contains(&mult_ratio);
+
+                    if is_2x_cadence {
+                        // Phase-lock 2X output ticks (e.g. 30->60Hz 4K monitor, 60->120Hz, 82->165Hz)
+                        // onto the {0.0, 0.5, 1.0} lattice so 50% of refreshes show 100% crisp native
+                        // frames (ps_copy) and 50% evaluate the exact t=0.50 NPU midpoint.
+                        let ideal_a = if raw_a < 0.25 {
+                            0.0
+                        } else if raw_a < 0.75 {
+                            0.5
+                        } else {
+                            1.0
+                        };
+                        let mut err_a = raw_a - ideal_a;
+                        if cadence_trim_s + err_a * span < -0.04 * span {
+                            err_a += 0.5;
+                        } else if cadence_trim_s + err_a * span > 0.54 * span {
+                            err_a -= 0.5;
+                        }
+                        cadence_trim_s = (cadence_trim_s + err_a * span * 0.20)
+                            .clamp(-0.05 * span, 0.55 * span);
+                    } else {
+                        cadence_trim_s *= 0.90;
+                    }
+
+                    let a_f32 = raw_a as f32;
+                    let (mut a, mut m) = if !active || is_idle_static || fs.scene_cut {
+                        (1.0f32, 1)
+                    } else if is_2x_cadence {
+                        if a_f32 >= 0.90 {
+                            (1.0, 1)
+                        } else if a_f32 <= 0.10 {
+                            (0.0, 2)
+                        } else if (0.40..=0.60).contains(&a_f32) {
+                            (0.50, 0)
+                        } else {
+                            (a_f32, 0)
+                        }
+                    } else if a_f32 >= 0.93 {
+                        (1.0, 1)
+                    } else if a_f32 <= 0.07 {
+                        (0.0, 2)
+                    } else {
+                        (a_f32, 0)
                     };
                     let mut p = match m {
                         2 => fs.qpc_a,
@@ -2638,8 +2717,10 @@ fn main() {
                         _ => fs.qpc_a + (a as f64) * span,
                     };
                     if ramp_dir == 0 && has_prev_p && p < prev_p_s - 0.0005 {
-                        m = 1; p = fs.qpc_b;
-                        (fs.slot_a, fs.slot_b, fi, 1.0, m, p)
+                        a = 1.0;
+                        m = 1;
+                        p = fs.qpc_b;
+                        (fs.slot_a, fs.slot_b, fi, a, m, p)
                     } else {
                         (fs.slot_a, fs.slot_b, fi, a, m, p)
                     }
@@ -2806,7 +2887,9 @@ fn main() {
             } else {
                 let rem = next_adaptive_tick.saturating_duration_since(now);
                 let waiting_stage = pipeline_mode == 2 && (stage_pending[0] || stage_pending[1]) && !in_flight;
-                let cap_sleep = if waiting_stage {
+                let wake_wgc = live3d_cap_on && wgc_cap.is_some() && !static_throttle;
+                let poll_dxgi = !live3d_cap_on && active && !static_throttle;
+                let cap_sleep = if waiting_stage || poll_dxgi {
                     rem.saturating_sub(Duration::from_micros(300)).min(Duration::from_millis(2))
                 } else if static_throttle {
                     rem.saturating_sub(Duration::from_micros(300)).min(Duration::from_millis(4))
@@ -2814,13 +2897,17 @@ fn main() {
                     rem.saturating_sub(Duration::from_micros(300))
                 };
                 if rem > Duration::from_micros(600) {
-                    sleep_hr(cap_sleep, pipeline_mode >= 1 && in_flight);
+                    sleep_hr(cap_sleep, pipeline_mode >= 1 && in_flight, wake_wgc);
                 } else {
                     std::hint::spin_loop();
                 }
             }
         } else if !acquired {
-            sleep_hr(Duration::from_millis(2), pipeline_mode >= 1 && in_flight);
+            sleep_hr(
+                Duration::from_millis(2),
+                pipeline_mode >= 1 && in_flight,
+                live3d_cap_on && wgc_cap.is_some(),
+            );
         }
     }
 
@@ -2843,6 +2930,7 @@ fn main() {
         for &(id, _, _) in &hotkeys { let _ = UnregisterHotKey(hwnd, id); }
         if let Some(h) = hi_timer { let _ = CloseHandle(h); }
         if let Some(ev) = npu_event { let _ = CloseHandle(ev); }
+        if let Some(ev) = wgc_event { let _ = CloseHandle(ev); }
         remove_tray_icon(hwnd);
         let _ = DestroyWindow(hwnd);
         timeEndPeriod(1);
