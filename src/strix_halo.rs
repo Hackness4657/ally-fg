@@ -71,9 +71,11 @@ pub fn mode_label(mode_idx: i32) -> &'static str {
 
 /// Compute target output frame rate from active mode, captured base FPS, and detected monitor Hz.
 ///
-/// - Multiplier modes (`2X`, `3X`, `4X`) scale up to `max(120, monitor_hz)` (clamped to 240 FPS,
-///   or `max_fps_override` when `--max-fps` is explicitly specified), unlocking 144 Hz and 165 Hz
-///   panels on Ryzen AI Max+ 395 handhelds such as AYANEO NEXT II, GPD Win 5, and OneXFly Apex.
+/// - Multiplier modes (`2X`, `3X`, `4X`) scale up to `monitor_hz` (clamped to `[60, 240]` FPS,
+///   or `max_fps_override` when `--max-fps` is explicitly specified). On 60 Hz 4K 3D displays
+///   (e.g. ZIMO M1) this locks 30->60 Hz cleanly with zero VSync phase drift or DWM frame drops;
+///   on 120–165 Hz Strix Halo handheld panels (AYANEO NEXT II, GPD Win 5, OneXFly Apex) it unlocks
+///   the full 120–165 FPS output range automatically.
 /// - Adaptive target modes (`A60..A165`) lock onto their exact requested output frequency.
 pub fn compute_target_output_fps(
     mode_idx: i32,
@@ -83,7 +85,7 @@ pub fn compute_target_output_fps(
 ) -> f64 {
     let ceiling = max_fps_override
         .filter(|&v| v >= 30.0)
-        .unwrap_or_else(|| (monitor_hz as f64).clamp(120.0, 240.0));
+        .unwrap_or_else(|| (monitor_hz as f64).clamp(60.0, 240.0));
     match mode_idx {
         0 => (base_fps * 2.0).clamp(24.0, ceiling),
         1 => (base_fps * 3.0).clamp(36.0, ceiling),
@@ -735,6 +737,9 @@ mod tests {
 
     #[test]
     fn high_refresh_pacing_scales_to_144_and_165hz_on_strix_halo_handhelds() {
+        // External 4K 60 Hz monitor (e.g. ZIMO M1): 31.5 FPS * 2X and 30 FPS * 4X lock cleanly to 60.0 FPS
+        assert!((compute_target_output_fps(0, 31.5, 60, None) - 60.0).abs() < 1e-6);
+        assert!((compute_target_output_fps(5, 30.0, 60, None) - 60.0).abs() < 1e-6);
         // 165 Hz AYANEO NEXT II OLED: 55 FPS * 3X = 165 FPS; 60 FPS * 3X clamps cleanly at 165 FPS
         assert!((compute_target_output_fps(1, 55.0, 165, None) - 165.0).abs() < 1e-6);
         assert!((compute_target_output_fps(1, 60.0, 165, None) - 165.0).abs() < 1e-6);

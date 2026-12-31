@@ -14,7 +14,8 @@
 
 use std::ffi::c_void;
 use std::path::Path;
-use windows::core::{Interface, HSTRING, PWSTR};
+use windows::core::{IInspectable, Interface, HSTRING, PWSTR};
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
     GraphicsCaptureSession,
@@ -22,12 +23,12 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    OpenProcess, QueryFullProcessImageNameW, SetEvent, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -56,7 +57,8 @@ pub struct TargetWindowInfo {
 }
 
 /// System shells, Strix Halo handheld companion overlays (GPD / OneXPlayer / AYANEO / ASUS),
-/// frame-rate profilers, and Live 3D executables that must never steal game profile or WGC focus.
+/// desktop browsers/chat/dev tools, game launchers, frame-rate profilers, and Live 3D executables
+/// that must never steal game profile or WGC focus when alt-tabbing.
 pub fn is_ignored_capture_exe(exe_lower: &str) -> bool {
     const IGNORED: &[&str] = &[
         // Self & Windows shell / system processes
@@ -82,6 +84,45 @@ pub fn is_ignored_capture_exe(exe_lower: &str) -> bool {
         "conhost.exe",
         "windowsterminal.exe",
         "openconsole.exe",
+        "snippingtool.exe",
+        "screenclippinghost.exe",
+        "notepad.exe",
+        "mspaint.exe",
+        "systemsettings.exe",
+        // Desktop browsers, chat, dev, and streaming apps
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "arc.exe",
+        "discord.exe",
+        "slack.exe",
+        "telegram.exe",
+        "line.exe",
+        "wechat.exe",
+        "antigravity.exe",
+        "code.exe",
+        "cursor.exe",
+        "devenv.exe",
+        "obs64.exe",
+        "obs32.exe",
+        "sharex.exe",
+        "spotify.exe",
+        // Game launchers & third-party framegen utilities
+        "losslessscaling.exe",
+        "steamwebhelper.exe",
+        "epicgameslauncher.exe",
+        "battle.net.exe",
+        "riotclientservices.exe",
+        "eadesktop.exe",
+        "upc.exe",
+        "galaxyclient.exe",
+        "ffxivlauncher.exe",
+        "ffxivlaunchertc.exe",
+        "ffxiv_boot.exe",
+        "ffxiv_sysinfo.exe",
         // ASUS ROG Ally / Flow Z13
         "armourycrate.exe",
         "armourycrate.usersessionhelper.exe",
@@ -343,10 +384,15 @@ pub struct WgcWindowCapture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
+    arrived_token: Option<EventRegistrationToken>,
 }
 
 impl WgcWindowCapture {
-    pub fn new(d3d_device: &ID3D11Device, target_hwnd: HWND) -> Result<Self, String> {
+    pub fn new(
+        d3d_device: &ID3D11Device,
+        target_hwnd: HWND,
+        wake_event_raw: isize,
+    ) -> Result<Self, String> {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
 
@@ -376,10 +422,23 @@ impl WgcWindowCapture {
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt_dev,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                3,
                 size,
             )
             .map_err(|e| format!("Direct3D11CaptureFramePool::CreateFreeThreaded failed: {e}"))?;
+
+            let arrived_token = if wake_event_raw != 0 {
+                let handler =
+                    TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+                        move |_sender, _args| {
+                            let _ = SetEvent(HANDLE(wake_event_raw as *mut c_void));
+                            Ok(())
+                        },
+                    );
+                pool.FrameArrived(&handler).ok()
+            } else {
+                None
+            };
 
             let session = pool
                 .CreateCaptureSession(&item)
@@ -400,6 +459,7 @@ impl WgcWindowCapture {
                 pool,
                 session,
                 pool_size: size,
+                arrived_token,
             })
         }
     }
@@ -461,7 +521,7 @@ impl WgcWindowCapture {
                 let _ = self.pool.Recreate(
                     &self.winrt_dev,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
+                    3,
                     content_size,
                 );
             }
@@ -481,6 +541,9 @@ impl WgcWindowCapture {
 
 impl Drop for WgcWindowCapture {
     fn drop(&mut self) {
+        if let Some(tok) = self.arrived_token.take() {
+            let _ = self.pool.RemoveFrameArrived(tok);
+        }
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -501,9 +564,16 @@ mod tests {
             "handheldcompanion.exe",
             "live3d-npu.exe",
             "foldholo.exe",
+            "antigravity.exe",
+            "discord.exe",
+            "snippingtool.exe",
+            "chrome.exe",
+            "ffxivlaunchertc.exe",
+            "losslessscaling.exe",
         ] {
             assert!(is_ignored_capture_exe(ignored), "{ignored} should be ignored");
         }
+        assert!(!is_ignored_capture_exe("ffxiv_dx11.exe"));
         assert!(!is_ignored_capture_exe("cyberpunk2077.exe"));
         assert!(!is_ignored_capture_exe("forzahorizon5.exe"));
         assert!(!is_ignored_capture_exe("ds.exe"));
