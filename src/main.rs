@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use strix_halo::{
     compute_target_output_fps, create_primary_d3d11_device, find_vitis_ep_dll, is_vitis_ep_pkg_name,
@@ -51,8 +51,8 @@ use windows::Win32::UI::Input::XboxController::{
     XINPUT_VIBRATION,
 };
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+    NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -217,6 +217,24 @@ fn add_tray_icon(hwnd: HWND) {
         let n = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..n].copy_from_slice(&tip[..n]);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn show_tray_balloon(hwnd: HWND, title: &str, body: &str) {
+    unsafe {
+        let mut nid = NOTIFYICONDATAW::default();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        let t: Vec<u16> = title.encode_utf16().collect();
+        let nt = t.len().min(nid.szInfoTitle.len() - 1);
+        nid.szInfoTitle[..nt].copy_from_slice(&t[..nt]);
+        let b: Vec<u16> = body.encode_utf16().collect();
+        let nb = b.len().min(nid.szInfo.len() - 1);
+        nid.szInfo[..nb].copy_from_slice(&b[..nb]);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -542,6 +560,54 @@ fn show_msg_box(title: &str, msg: &str, is_error: bool) {
     }
 }
 
+#[repr(C)]
+struct WinExceptionRecord {
+    exception_code: u32,
+    exception_flags: u32,
+    exception_record: *mut c_void,
+    exception_address: *mut c_void,
+    number_parameters: u32,
+}
+
+#[repr(C)]
+struct WinExceptionPointers {
+    exception_record: *mut WinExceptionRecord,
+    context_record: *mut c_void,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetUnhandledExceptionFilter(
+        filter: unsafe extern "system" fn(*mut WinExceptionPointers) -> i32,
+    ) -> *mut c_void;
+}
+
+unsafe extern "system" fn seh_crash_filter(ep: *mut WinExceptionPointers) -> i32 {
+    let (code, addr) = if !ep.is_null() && !(*ep).exception_record.is_null() {
+        let rec = &*(*ep).exception_record;
+        (rec.exception_code, rec.exception_address as usize)
+    } else {
+        (0, 0)
+    };
+    let msg = format!(
+        "Ally FrameGen v{APP_VERSION} encountered an unhandled native exception!\n\nException Code: 0x{code:08X}\nFault Address: 0x{addr:016X}\n\nNote: If 0xC0000409 / 0xC0000005 happened during NPU init while Live 3D NPU is active, try launching Ally FrameGen before pressing Alt+G in Live 3D NPU.\nSee ally_fg_last.log / ally_fg_crash.log for details."
+    );
+    let _ = std::fs::write(app_dir().join("ally_fg_crash.log"), &msg);
+    show_msg_box("Ally FrameGen — Crash Report", &msg, true);
+    0 // EXCEPTION_CONTINUE_SEARCH
+}
+
+fn install_crash_handlers() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("Ally FrameGen v{APP_VERSION} Rust panic:\n\n{info}\n");
+        let _ = std::fs::write(app_dir().join("ally_fg_crash.log"), &msg);
+        show_msg_box("Ally FrameGen — Unexpected Error", &msg, true);
+    }));
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(seh_crash_filter);
+    }
+}
+
 /// Offline bit-exact parity & speed verification mode (`--verify-dualpyr <in_f32.bin> <out_f32.bin>`).
 fn run_verify_dualpyr(in_path: &str, out_path: &str, log_path: &str) {
     let mut log_f = if !log_path.is_empty() { std::fs::File::create(log_path).ok() } else { None };
@@ -549,18 +615,17 @@ fn run_verify_dualpyr(in_path: &str, out_path: &str, log_path: &str) {
         eprintln!("{s}");
         if let Some(ref mut f) = log_f {
             let _ = writeln!(f, "{s}");
+            let _ = f.flush();
         }
     };
 
     let base_dir = app_dir();
+    let _ = std::env::set_current_dir(&base_dir);
     let ort_dll = find_ort_dll(&base_dir);
     let vitis_dll = find_vitis_ep_dll(&base_dir);
     prepare_npu_dll_environment(&base_dir, &ort_dll, &vitis_dll);
     let (npu_ccd_mask, cpu_msg) = resolve_npu_worker_affinity();
     logln(format!("[VERIFY] {cpu_msg}"));
-    if let Some(mask) = npu_ccd_mask {
-        let _ = pin_current_thread(mask);
-    }
     let pool_hook = npu_ccd_mask.map(|mask| {
         Arc::new(move || {
             let _ = pin_current_thread(mask);
@@ -568,13 +633,25 @@ fn run_verify_dualpyr(in_path: &str, out_path: &str, log_path: &str) {
     });
 
     let t_init = Instant::now();
-    let mut npu = match NpuFlowEngine::new_with_thread_init(&ort_dll, &vitis_dll, &base_dir, 0, false, pool_hook) {
+    let mut trace = |line: &str| logln(line.to_string());
+    let mut npu = match NpuFlowEngine::new_with_thread_init(
+        &ort_dll,
+        &vitis_dll,
+        &base_dir,
+        0,
+        false,
+        pool_hook,
+        &mut trace,
+    ) {
         Ok(e) => e,
         Err(err) => {
             logln(format!("[VERIFY] NPU init FAILED: {err}"));
             std::process::exit(1);
         }
     };
+    if let Some(mask) = npu_ccd_mask {
+        let _ = pin_current_thread(mask);
+    }
     logln(format!("[VERIFY] DualPyr v4-Fast NPU init OK in {:.2}s", t_init.elapsed().as_secs_f64()));
 
     let raw = std::fs::read(in_path).expect("Failed to read verify input binary");
@@ -644,6 +721,90 @@ fn open_dxgi_duplication(
         let dup = out1.DuplicateOutput(device).ok()?;
         Some((dup, x, y, w, h))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resize_capture_ring_and_swapchain(
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    swap_chain: &IDXGISwapChain1,
+    sc_flags: u32,
+    new_w: u32,
+    new_h: u32,
+    ring_n: usize,
+    t_ring: &mut Vec<ID3D11Texture2D>,
+    srv_ring: &mut Vec<ID3D11ShaderResourceView>,
+    rtv_back: &mut Option<ID3D11RenderTargetView>,
+    vp_full: &mut D3D11_VIEWPORT,
+) -> Result<(), String> {
+    let new_w = new_w.max(64);
+    let new_h = new_h.max(64);
+    unsafe {
+        // Release all GPU references to backbuffer and old capture ring BEFORE ResizeBuffers
+        ctx.ClearState();
+        ctx.Flush();
+        *rtv_back = None;
+        srv_ring.clear();
+        t_ring.clear();
+
+        swap_chain
+            .ResizeBuffers(
+                3,
+                new_w,
+                new_h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_SWAP_CHAIN_FLAG(sc_flags as i32),
+            )
+            .map_err(|e| format!("ResizeBuffers({new_w}x{new_h}): {e}"))?;
+
+        let bb: ID3D11Texture2D = swap_chain
+            .GetBuffer(0)
+            .map_err(|e| format!("SwapChain::GetBuffer(0): {e}"))?;
+        let mut new_rtv = None;
+        device
+            .CreateRenderTargetView(&bb, None, Some(&mut new_rtv))
+            .map_err(|e| format!("CreateRenderTargetView: {e}"))?;
+        *rtv_back = new_rtv;
+
+        let td = D3D11_TEXTURE2D_DESC {
+            Width: new_w,
+            Height: new_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        t_ring.reserve(ring_n);
+        srv_ring.reserve(ring_n);
+        for _ in 0..ring_n {
+            let mut t = None;
+            device
+                .CreateTexture2D(&td, None, Some(&mut t))
+                .map_err(|e| format!("CreateTexture2D({new_w}x{new_h}): {e}"))?;
+            let tex = t.ok_or_else(|| "CreateTexture2D returned None".to_string())?;
+            let mut s = None;
+            device
+                .CreateShaderResourceView(&tex, None, Some(&mut s))
+                .map_err(|e| format!("CreateShaderResourceView: {e}"))?;
+            let srv = s.ok_or_else(|| "CreateShaderResourceView returned None".to_string())?;
+            t_ring.push(tex);
+            srv_ring.push(srv);
+        }
+
+        *vp_full = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: new_w as f32,
+            Height: new_h as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+    }
+    Ok(())
 }
 
 fn main() {
@@ -732,15 +893,29 @@ fn main() {
         return;
     }
 
-    let mut log_file = if !log_path.is_empty() { std::fs::File::create(&log_path).ok() } else { None };
-    macro_rules! logln {
-        ($($arg:tt)*) => {{
-            let s = format!($($arg)*);
-            eprintln!("{s}");
-            if let Some(ref mut f) = log_file {
+    install_crash_handlers();
+
+    let effective_log_path = if !log_path.is_empty() {
+        PathBuf::from(&log_path)
+    } else {
+        app_dir().join("ally_fg_last.log")
+    };
+    let shared_log: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(
+        std::fs::File::create(&effective_log_path).ok(),
+    ));
+    let write_log_line = |s: &str| {
+        eprintln!("{s}");
+        if let Ok(mut guard) = shared_log.lock() {
+            if let Some(ref mut f) = *guard {
                 let _ = writeln!(f, "{s}");
                 let _ = f.flush();
             }
+        }
+    };
+    macro_rules! logln {
+        ($($arg:tt)*) => {{
+            let s = format!($($arg)*);
+            write_log_line(&s);
         }};
     }
 
@@ -767,6 +942,7 @@ fn main() {
 
     // 1. Pre-flight check for ORT DLL + all 3 DualPyr v4-Fast EPContext models + AMD XDNA 2 VitisAI EP
     let base_dir = app_dir();
+    let _ = std::env::set_current_dir(&base_dir);
     let ort_dll = find_ort_dll(&base_dir);
     let vitis_dll = find_vitis_ep_dll(&base_dir);
     let mut missing_files = Vec::new();
@@ -776,6 +952,7 @@ fn main() {
     }
     if !missing_files.is_empty() {
         let list = missing_files.join("\n  • ");
+        logln!("[Ally FrameGen] Missing required files: {}", missing_files.join(", "));
         show_msg_box(
             "Ally FrameGen DualPyr — Missing Files",
             &format!(
@@ -786,6 +963,7 @@ fn main() {
         return;
     }
     if !Path::new(&vitis_dll).exists() {
+        logln!("[Ally FrameGen] VitisAI EP DLL not found: {vitis_dll}");
         show_msg_box(
             "Ally FrameGen — AMD XDNA 2 NPU Not Found",
             "A compatible AMD XDNA 2 NPU runtime was not found on this PC.\n\nPlease verify AMD NPU driver (32.0.203.280+) and Windows ML AMD NPU Execution Provider (or AMD Ryzen AI Software 1.7–1.9) installation.",
@@ -806,72 +984,86 @@ fn main() {
     let npu_event_raw: isize = npu_event.map(|h| h.0 as isize).unwrap_or(0);
 
     let model_dir_worker = base_dir.clone();
-    let npu_thread = std::thread::spawn(move || {
-        // On multi-CCD Ryzen AI Max+ 395 (Strix Halo), pin NPU worker + its 4-thread warp pool to
-        // CCD1 so CCD0 stays dedicated to the game and feature warping shares a single 32 MB L3!
-        if let Some(mask) = npu_ccd_mask {
-            let _ = pin_current_thread(mask);
-        }
-        let pool_hook = npu_ccd_mask.map(|mask| {
-            Arc::new(move || {
-                let _ = pin_current_thread(mask);
-            }) as Arc<dyn Fn() + Send + Sync>
-        });
-
-        let t_init = Instant::now();
-        let mut npu = match NpuFlowEngine::new_with_thread_init(
-            &ort_dll,
-            &vitis_dll,
-            &model_dir_worker,
-            0,
-            false,
-            pool_hook,
-        ) {
-            Ok(e) => {
-                let _ = tx_init.send(Ok(t_init.elapsed().as_secs_f64()));
-                e
-            }
-            Err(err) => {
-                let _ = tx_init.send(Err(err));
-                return;
-            }
-        };
-        while let Ok((gen, frame_id, bgra, mut pack_buf)) = rx_in.recv() {
-            let t0 = Instant::now();
-            let (ready, err_opt) = match npu.process_frame(gen, frame_id, &bgra, ENC_W * 4) {
-                Ok(r) => (r, None),
-                Err(e) => (false, Some(e)),
-            };
-            let done_at = Instant::now();
-            let npu_ms = done_at.duration_since(t0).as_secs_f64() * 1000.0;
-            if ready && !npu.last_is_static {
-                if pack_buf.len() != OUT_PACK_LEN {
-                    pack_buf.resize(OUT_PACK_LEN, 0);
+    let worker_log = Arc::clone(&shared_log);
+    let npu_thread = std::thread::Builder::new()
+        .name("npu_worker".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let mut trace = |line: &str| {
+                eprintln!("{line}");
+                if let Ok(mut guard) = worker_log.lock() {
+                    if let Some(ref mut f) = *guard {
+                        let _ = writeln!(f, "{line}");
+                        let _ = f.flush();
+                    }
                 }
-                pack_buf.copy_from_slice(&npu.out_pack_f16);
-            }
-            let msg = NpuResult {
-                gen,
-                pair_a: npu.last_pair_a,
-                pair_b: npu.last_pair_b,
-                ready,
-                scene_cut: npu.last_scene_cut,
-                is_static: npu.last_is_static,
-                mean_diff: npu.last_mean_diff,
-                bgra_recycled: bgra,
-                out_pack: pack_buf,
-                npu_ms,
-                npu_only_ms: npu.last_npu_only_ms,
-                cpu_glue_ms: npu.last_cpu_glue_ms,
-                done_at,
-                error: err_opt,
             };
-            if tx_out.send(msg).is_err() { break; }
-            if npu_event_raw != 0 {
-                unsafe { let _ = SetEvent(HANDLE(npu_event_raw as *mut c_void)); }
+            let pool_hook = npu_ccd_mask.map(|mask| {
+                Arc::new(move || {
+                    let _ = pin_current_thread(mask);
+                }) as Arc<dyn Fn() + Send + Sync>
+            });
+
+            let t_init = Instant::now();
+            let mut npu = match NpuFlowEngine::new_with_thread_init(
+                &ort_dll,
+                &vitis_dll,
+                &model_dir_worker,
+                0,
+                false,
+                pool_hook,
+                &mut trace,
+            ) {
+                Ok(e) => {
+                    // Pin NPU worker to secondary CCD (CCD1) AFTER WinML/VitisAI sessions initialize
+                    if let Some(mask) = npu_ccd_mask {
+                        let _ = pin_current_thread(mask);
+                    }
+                    let _ = tx_init.send(Ok(t_init.elapsed().as_secs_f64()));
+                    e
+                }
+                Err(err) => {
+                    let _ = tx_init.send(Err(err));
+                    return;
+                }
+            };
+            while let Ok((gen, frame_id, bgra, mut pack_buf)) = rx_in.recv() {
+                let t0 = Instant::now();
+                let (ready, err_opt) = match npu.process_frame(gen, frame_id, &bgra, ENC_W * 4) {
+                    Ok(r) => (r, None),
+                    Err(e) => (false, Some(e)),
+                };
+                let done_at = Instant::now();
+                let npu_ms = done_at.duration_since(t0).as_secs_f64() * 1000.0;
+                if ready && !npu.last_is_static {
+                    if pack_buf.len() != OUT_PACK_LEN {
+                        pack_buf.resize(OUT_PACK_LEN, 0);
+                    }
+                    pack_buf.copy_from_slice(&npu.out_pack_f16);
+                }
+                let msg = NpuResult {
+                    gen,
+                    pair_a: npu.last_pair_a,
+                    pair_b: npu.last_pair_b,
+                    ready,
+                    scene_cut: npu.last_scene_cut,
+                    is_static: npu.last_is_static,
+                    mean_diff: npu.last_mean_diff,
+                    bgra_recycled: bgra,
+                    out_pack: pack_buf,
+                    npu_ms,
+                    npu_only_ms: npu.last_npu_only_ms,
+                    cpu_glue_ms: npu.last_cpu_glue_ms,
+                    done_at,
+                    error: err_opt,
+                };
+                if tx_out.send(msg).is_err() { break; }
+                if npu_event_raw != 0 {
+                    unsafe { let _ = SetEvent(HANDLE(npu_event_raw as *mut c_void)); }
+                }
             }
-        }
-    });
+        })
+        .expect("Failed to spawn NPU worker thread");
 
     match rx_init.recv() {
         Ok(Ok(init_s)) => {
@@ -963,7 +1155,7 @@ fn main() {
         let mut rtv = None;
         device.CreateRenderTargetView(&bb, None, Some(&mut rtv)).unwrap();
         logln!("[DX11] SwapChain ready (BufferCount=3, VRR/ALLOW_TEARING={allow_tearing})");
-        (sc, rtv.unwrap(), sc_flags, p_flags)
+        (sc, rtv, sc_flags, p_flags)
     };
 
     // 4. Compile ONLY 5 ultra-lean DualPyr D3D11 Shaders!
@@ -1024,17 +1216,21 @@ fn main() {
         }
     };
 
-    // 32-slot capture ring (2x deeper than v0.5.0) prevents slot eviction on Radeon 8060S
-    // high-base-FPS (60-90 FPS -> 120-165 Hz) games even while sharing XDNA 2 NPU with Live 3D!
-    const RING_N: usize = 32;
-    let mut t_ring: [ID3D11Texture2D; RING_N] = std::array::from_fn(|_| {
-        make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
-    });
-    let mut srv_ring: [ID3D11ShaderResourceView; RING_N] = std::array::from_fn(|idx| unsafe {
-        let mut s = None;
-        device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap();
-        s.unwrap()
-    });
+    // 16-slot capture ring (~530 MB at 4K vs 1.06 GB for 32-slot) keeps ample headroom for
+    // 60-90 FPS -> 120-165 Hz interpolation while staying lean on 4K displays and shared XDNA 2 NPU.
+    const RING_N: usize = 16;
+    let mut t_ring: Vec<ID3D11Texture2D> = (0..RING_N)
+        .map(|_| {
+            make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
+        })
+        .collect();
+    let mut srv_ring: Vec<ID3D11ShaderResourceView> = (0..RING_N)
+        .map(|idx| unsafe {
+            let mut s = None;
+            device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap();
+            s.unwrap()
+        })
+        .collect();
     let down_bind = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
     let d_ring: [ID3D11Texture2D; RING_N] = std::array::from_fn(|_| {
         make_tex(ENC_W as u32, ENC_H as u32, DXGI_FORMAT_B8G8R8A8_UNORM, down_bind, D3D11_USAGE_DEFAULT, 0)
@@ -1266,6 +1462,22 @@ fn main() {
         mode_label(mode_idx),
         hotkeys.len()
     );
+    if !start_hidden {
+        let cap_tag = if live3d_cap_on { "3DCAP ON (WGC)" } else { "DXGI Monitor" };
+        show_tray_balloon(
+            hwnd,
+            &format!("Ally FrameGen v{APP_VERSION} Running"),
+            &format!(
+                "Mode: {} | {} | {}Hz\nFocus a Borderless/Windowed game to start. Alt+PgDn opens menu.",
+                mode_label(mode_idx),
+                cap_tag,
+                monitor_hz
+            ),
+        );
+    }
+    if live3d_cap_on {
+        logln!("[WGC] Waiting for a foreground Borderless/Windowed game window (Alt+PgDn opens menu anytime).");
+    }
     let mut dumped_frame = false;
     let mut interp_frames_seen: u32 = 0;
 
@@ -1350,48 +1562,60 @@ fn main() {
                             let size_changed = bw != width || bh != height;
                             overlay_x = bx;
                             overlay_y = by;
+                            let mut resize_ok = true;
                             if size_changed {
-                                width = bw;
-                                height = bh;
-                                unsafe {
-                                    t_ring = std::array::from_fn(|_| {
-                                        make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
-                                    });
-                                    srv_ring = std::array::from_fn(|idx| {
-                                        let mut s = None; device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
-                                    });
-                                    ctx.OMSetRenderTargets(None, None);
-                                    ctx.PSSetShaderResources(0, Some(&null_srvs_8));
-                                    drop(rtv_back);
-                                    let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
-                                    let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
-                                    let mut new_rtv = None;
-                                    device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv)).unwrap();
-                                    rtv_back = new_rtv.unwrap();
-                                    vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+                                match resize_capture_ring_and_swapchain(
+                                    &device,
+                                    &ctx,
+                                    &swap_chain,
+                                    sc_flags,
+                                    bw,
+                                    bh,
+                                    RING_N,
+                                    &mut t_ring,
+                                    &mut srv_ring,
+                                    &mut rtv_back,
+                                    &mut vp_full,
+                                ) {
+                                    Ok(()) => {
+                                        width = bw;
+                                        height = bh;
+                                    }
+                                    Err(err) => {
+                                        logln!("[WGC] Resize failed on attach ({bw}x{bh}): {err}");
+                                        let _ = resize_capture_ring_and_swapchain(
+                                            &device, &ctx, &swap_chain, sc_flags, width, height, RING_N,
+                                            &mut t_ring, &mut srv_ring, &mut rtv_back, &mut vp_full,
+                                        );
+                                        wgc_cap = None;
+                                        wgc_target_hwnd = HWND(std::ptr::null_mut());
+                                        resize_ok = false;
+                                    }
                                 }
                             }
-                            if size_changed || pos_changed {
-                                position_overlay_window(hwnd, overlay_x, overlay_y, width, height, live3d_presenter_hwnd, false);
+                            if resize_ok {
+                                if size_changed || pos_changed {
+                                    position_overlay_window(hwnd, overlay_x, overlay_y, width, height, live3d_presenter_hwnd, false);
+                                }
+                                window_shown = false;
+                                warmup_frames = 2;
+                                capture_gen = capture_gen.wrapping_add(1);
+                                stage_pending = [false; 2];
+                                flow_slots = [FlowSlot::default(); 2];
+                                has_uploaded_flow = false;
+                                active_id_b = 0;
+                                has_prev_p = false;
+                                monitor_hz = query_monitor_refresh_hz(wgc_target_hwnd);
+                                logln!(
+                                    "[WGC] Locked onto [{}] ({}x{} @ {},{}, {}Hz) — WDA_NONE Live 3D Capturable!",
+                                    fg_info.exe_lower,
+                                    width,
+                                    height,
+                                    overlay_x,
+                                    overlay_y,
+                                    monitor_hz
+                                );
                             }
-                            window_shown = false;
-                            warmup_frames = 2;
-                            capture_gen = capture_gen.wrapping_add(1);
-                            stage_pending = [false; 2];
-                            flow_slots = [FlowSlot::default(); 2];
-                            has_uploaded_flow = false;
-                            active_id_b = 0;
-                            has_prev_p = false;
-                            monitor_hz = query_monitor_refresh_hz(wgc_target_hwnd);
-                            logln!(
-                                "[WGC] Locked onto [{}] ({}x{} @ {},{}, {}Hz) — WDA_NONE Live 3D Capturable!",
-                                fg_info.exe_lower,
-                                width,
-                                height,
-                                overlay_x,
-                                overlay_y,
-                                monitor_hz
-                            );
                         }
                         Err(e) => {
                             logln!("[WGC] Could not attach to [{}]: {e}", fg_info.exe_lower);
@@ -1684,6 +1908,7 @@ fn main() {
                             wf.texture.GetDesc(&mut sd);
                             let cw = wf.content_w.min(sd.Width).max(64);
                             let ch = wf.content_h.min(sd.Height).max(64);
+                            let mut frame_resize_ok = true;
                             if cw != width || ch != height {
                                 if let Some(b) = is_target_window_still_alive(wgc_target_hwnd) {
                                     overlay_x = b.x;
@@ -1693,50 +1918,62 @@ fn main() {
                                     "[WGC] Game window resized {}x{} -> {}x{}, resizing SwapChain & ring!",
                                     width, height, cw, ch
                                 );
-                                width = cw;
-                                height = ch;
-                                t_ring = std::array::from_fn(|_| {
-                                    make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
-                                });
-                                srv_ring = std::array::from_fn(|idx| {
-                                    let mut s = None; device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
-                                });
-                                ctx.OMSetRenderTargets(None, None);
-                                ctx.PSSetShaderResources(0, Some(&null_srvs_8));
-                                drop(rtv_back);
-                                let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
-                                let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
-                                let mut new_rtv = None;
-                                device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv)).unwrap();
-                                rtv_back = new_rtv.unwrap();
-                                vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
-                                position_overlay_window(hwnd, overlay_x, overlay_y, width, height, live3d_presenter_hwnd, false);
-                                window_shown = false;
-                                warmup_frames = 2;
-                                capture_gen = capture_gen.wrapping_add(1);
-                                stage_pending = [false; 2];
-                                flow_slots = [FlowSlot::default(); 2];
-                                has_uploaded_flow = false;
-                                active_id_b = 0;
-                                has_prev_p = false;
+                                match resize_capture_ring_and_swapchain(
+                                    &device,
+                                    &ctx,
+                                    &swap_chain,
+                                    sc_flags,
+                                    cw,
+                                    ch,
+                                    RING_N,
+                                    &mut t_ring,
+                                    &mut srv_ring,
+                                    &mut rtv_back,
+                                    &mut vp_full,
+                                ) {
+                                    Ok(()) => {
+                                        width = cw;
+                                        height = ch;
+                                        position_overlay_window(hwnd, overlay_x, overlay_y, width, height, live3d_presenter_hwnd, false);
+                                        window_shown = false;
+                                        warmup_frames = 2;
+                                        capture_gen = capture_gen.wrapping_add(1);
+                                        stage_pending = [false; 2];
+                                        flow_slots = [FlowSlot::default(); 2];
+                                        has_uploaded_flow = false;
+                                        active_id_b = 0;
+                                        has_prev_p = false;
+                                    }
+                                    Err(err) => {
+                                        logln!("[WGC] Frame resize failed ({cw}x{ch}): {err}");
+                                        let _ = resize_capture_ring_and_swapchain(
+                                            &device, &ctx, &swap_chain, sc_flags, width, height, RING_N,
+                                            &mut t_ring, &mut srv_ring, &mut rtv_back, &mut vp_full,
+                                        );
+                                        detach_err = Some(err);
+                                        frame_resize_ok = false;
+                                    }
+                                }
                             }
-                            let slot = ring_wr;
-                            ring_wr = (ring_wr + 1) & (RING_N - 1);
-                            if sd.Width == width && sd.Height == height {
-                                ctx.CopyResource(&t_ring[slot], &wf.texture);
-                            } else {
-                                let src_box = D3D11_BOX {
-                                    left: 0,
-                                    top: 0,
-                                    front: 0,
-                                    right: width.min(sd.Width),
-                                    bottom: height.min(sd.Height),
-                                    back: 1,
-                                };
-                                ctx.CopySubresourceRegion(&t_ring[slot], 0, 0, 0, 0, &wf.texture, 0, Some(&src_box));
+                            if frame_resize_ok && t_ring.len() == RING_N {
+                                let slot = ring_wr;
+                                ring_wr = (ring_wr + 1) & (RING_N - 1);
+                                if sd.Width == width && sd.Height == height {
+                                    ctx.CopyResource(&t_ring[slot], &wf.texture);
+                                } else {
+                                    let src_box = D3D11_BOX {
+                                        left: 0,
+                                        top: 0,
+                                        front: 0,
+                                        right: width.min(sd.Width),
+                                        bottom: height.min(sd.Height),
+                                        back: 1,
+                                    };
+                                    ctx.CopySubresourceRegion(&t_ring[slot], 0, 0, 0, 0, &wf.texture, 0, Some(&src_box));
+                                }
+                                acquired_slot = slot;
+                                got_wgc = true;
                             }
-                            acquired_slot = slot;
-                            got_wgc = true;
                         }
                     }
                     Ok(None) => {}
@@ -1772,7 +2009,7 @@ fn main() {
                     Err(DXGI_ERROR_ACCESS_LOST.into())
                 };
                 if hr.is_ok() {
-                    let has_new_pixels = info.AccumulatedFrames > 0;
+                    let mut has_new_pixels = info.AccumulatedFrames > 0;
                     if has_new_pixels {
                         acquired_qpc_raw = info.LastPresentTime;
                         if let Some(r) = res {
@@ -1781,33 +2018,46 @@ fn main() {
                             src_tex.GetDesc(&mut sd);
                             if sd.Width != width || sd.Height != height {
                                 logln!("[DX11] Resolution changed {}x{} -> {}x{}, resizing SwapChain & ring!", width, height, sd.Width, sd.Height);
-                                width = sd.Width;
-                                height = sd.Height;
-                                t_ring = std::array::from_fn(|_| {
-                                    make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
-                                });
-                                srv_ring = std::array::from_fn(|idx| {
-                                    let mut s = None; device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
-                                });
-                                ctx.OMSetRenderTargets(None, None);
-                                ctx.PSSetShaderResources(0, Some(&null_srvs_8));
-                                drop(rtv_back);
-                                let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
-                                let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
-                                let mut new_rtv = None;
-                                device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv)).unwrap();
-                                rtv_back = new_rtv.unwrap();
-                                vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
-                                position_overlay_window(hwnd, overlay_x, overlay_y, width, height, None, false);
-                                window_shown = false; warmup_frames = 3;
-                                capture_gen = capture_gen.wrapping_add(1);
-                                stage_pending = [false; 2]; flow_slots = [FlowSlot::default(); 2];
-                                has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
+                                match resize_capture_ring_and_swapchain(
+                                    &device,
+                                    &ctx,
+                                    &swap_chain,
+                                    sc_flags,
+                                    sd.Width,
+                                    sd.Height,
+                                    RING_N,
+                                    &mut t_ring,
+                                    &mut srv_ring,
+                                    &mut rtv_back,
+                                    &mut vp_full,
+                                ) {
+                                    Ok(()) => {
+                                        width = sd.Width;
+                                        height = sd.Height;
+                                        position_overlay_window(hwnd, overlay_x, overlay_y, width, height, None, false);
+                                        window_shown = false; warmup_frames = 3;
+                                        capture_gen = capture_gen.wrapping_add(1);
+                                        stage_pending = [false; 2]; flow_slots = [FlowSlot::default(); 2];
+                                        has_uploaded_flow = false; active_id_b = 0; has_prev_p = false;
+                                    }
+                                    Err(err) => {
+                                        logln!("[DX11] Resolution resize failed ({}x{}): {err}", sd.Width, sd.Height);
+                                        let _ = resize_capture_ring_and_swapchain(
+                                            &device, &ctx, &swap_chain, sc_flags, width, height, RING_N,
+                                            &mut t_ring, &mut srv_ring, &mut rtv_back, &mut vp_full,
+                                        );
+                                        has_new_pixels = false;
+                                    }
+                                }
                             }
-                            let slot = ring_wr;
-                            ring_wr = (ring_wr + 1) & (RING_N - 1);
-                            ctx.CopyResource(&t_ring[slot], &src_tex);
-                            acquired_slot = slot;
+                            if has_new_pixels && t_ring.len() == RING_N {
+                                let slot = ring_wr;
+                                ring_wr = (ring_wr + 1) & (RING_N - 1);
+                                ctx.CopyResource(&t_ring[slot], &src_tex);
+                                acquired_slot = slot;
+                            } else {
+                                has_new_pixels = false;
+                            }
                         }
                     }
                     if let Some(ref d) = dup { let _ = d.ReleaseFrame(); }
@@ -1824,28 +2074,37 @@ fn main() {
                         if let Some((new_dup, nx, ny, nw, nh)) = open_dxgi_duplication(&adapter, output_index, &device) {
                             overlay_x = nx;
                             overlay_y = ny;
+                            let mut rec_ok = true;
                             if nw != width || nh != height {
-                                width = nw; height = nh;
-                                t_ring = std::array::from_fn(|_| {
-                                    make_tex(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)
-                                });
-                                srv_ring = std::array::from_fn(|idx| {
-                                    let mut s = None; device.CreateShaderResourceView(&t_ring[idx], None, Some(&mut s)).unwrap(); s.unwrap()
-                                });
-                                ctx.OMSetRenderTargets(None, None);
-                                ctx.PSSetShaderResources(0, Some(&null_srvs_8));
-                                drop(rtv_back);
-                                let _ = swap_chain.ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(sc_flags as i32));
-                                let bb: ID3D11Texture2D = swap_chain.GetBuffer(0).unwrap();
-                                let mut new_rtv = None;
-                                device.CreateRenderTargetView(&bb, None, Some(&mut new_rtv)).unwrap();
-                                rtv_back = new_rtv.unwrap();
-                                vp_full = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
-                                position_overlay_window(hwnd, overlay_x, overlay_y, width, height, None, false);
+                                match resize_capture_ring_and_swapchain(
+                                    &device,
+                                    &ctx,
+                                    &swap_chain,
+                                    sc_flags,
+                                    nw,
+                                    nh,
+                                    RING_N,
+                                    &mut t_ring,
+                                    &mut srv_ring,
+                                    &mut rtv_back,
+                                    &mut vp_full,
+                                ) {
+                                    Ok(()) => {
+                                        width = nw;
+                                        height = nh;
+                                        position_overlay_window(hwnd, overlay_x, overlay_y, width, height, None, false);
+                                    }
+                                    Err(err) => {
+                                        logln!("[DX11] Recovery resize failed ({nw}x{nh}): {err}");
+                                        rec_ok = false;
+                                    }
+                                }
                             }
-                            dup = Some(new_dup);
-                            warmup_frames = 3;
-                            logln!("[DX11] Desktop Duplication recovered at {}x{}!", width, height);
+                            if rec_ok {
+                                dup = Some(new_dup);
+                                warmup_frames = 3;
+                                logln!("[DX11] Desktop Duplication recovered at {}x{}!", width, height);
+                            }
                         }
                     }
                     false
@@ -2266,33 +2525,35 @@ fn main() {
                     else if chosen.is_some() { prev_p_s = p_now; prev_s_s = s_now; has_prev_p = true; }
                 }
 
-                unsafe {
-                    let mut m_cb = D3D11_MAPPED_SUBRESOURCE::default();
-                    ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_cb)).unwrap();
-                    *(m_cb.pData as *mut ParamsCB) = ParamsCB {
-                        res: [width as f32, height as f32],
-                        mode,
-                        show_fps,
-                        real_fps: disp_real_fps,
-                        out_fps: disp_out_fps,
-                        alpha,
-                        mode_idx,
-                        split_mode: if split_mode { 1 } else { 0 },
-                        menu_open: if menu_open { 1 } else { 0 },
-                        menu_sel,
-                        flags: cur_flags,
-                        ver: parse_app_version(APP_VERSION),
-                        graph: graph_ring,
-                    };
-                    ctx.Unmap(&cb, 0);
+                if let Some(ref rtv_target) = rtv_back {
+                    if srv_ring.len() == RING_N {
+                        unsafe {
+                            let mut m_cb = D3D11_MAPPED_SUBRESOURCE::default();
+                            ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_cb)).unwrap();
+                            *(m_cb.pData as *mut ParamsCB) = ParamsCB {
+                                res: [width as f32, height as f32],
+                                mode,
+                                show_fps,
+                                real_fps: disp_real_fps,
+                                out_fps: disp_out_fps,
+                                alpha,
+                                mode_idx,
+                                split_mode: if split_mode { 1 } else { 0 },
+                                menu_open: if menu_open { 1 } else { 0 },
+                                menu_sel,
+                                flags: cur_flags,
+                                ver: parse_app_version(APP_VERSION),
+                                graph: graph_ring,
+                            };
+                            ctx.Unmap(&cb, 0);
 
-                    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                    ctx.VSSetShader(&vs, None);
-                    ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-                    ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-                    ctx.PSSetShaderResources(0, Some(&null_srvs_8));
-                    ctx.OMSetRenderTargets(Some(&[Some(rtv_back.clone())]), None);
-                    ctx.RSSetViewports(Some(&[vp_full]));
+                            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                            ctx.VSSetShader(&vs, None);
+                            ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                            ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+                            ctx.PSSetShaderResources(0, Some(&null_srvs_8));
+                            ctx.OMSetRenderTargets(Some(&[Some(rtv_target.clone())]), None);
+                            ctx.RSSetViewports(Some(&[vp_full]));
 
                     if mode == 1 || mode == 2 || !active {
                         ctx.PSSetShader(&ps_copy, None);
@@ -2360,11 +2621,13 @@ fn main() {
                     }
 
                     let _ = swap_chain.Present(0, present_flags);
-                    if !window_shown && !watchdog_hidden && (active || menu_open) {
-                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        let z_ref = if live3d_cap_on { live3d_presenter_hwnd } else { None };
-                        position_overlay_window(hwnd, overlay_x, overlay_y, width, height, z_ref, true);
-                        window_shown = true;
+                        if !window_shown && !watchdog_hidden && (active || menu_open) {
+                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            let z_ref = if live3d_cap_on { live3d_presenter_hwnd } else { None };
+                            position_overlay_window(hwnd, overlay_x, overlay_y, width, height, z_ref, true);
+                            window_shown = true;
+                        }
+                        }
                     }
                 }
                 last_present = Instant::now();

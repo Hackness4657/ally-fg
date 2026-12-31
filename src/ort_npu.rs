@@ -505,7 +505,7 @@ impl NpuFlowEngine {
         iters_s8: usize,
         unidir: bool,
     ) -> Result<Self, String> {
-        Self::new_with_thread_init(ort_dll, vitis_dll, model_dir, iters_s8, unidir, None)
+        Self::new_with_thread_init(ort_dll, vitis_dll, model_dir, iters_s8, unidir, None, &mut |_| {})
     }
 
     pub fn new_with_thread_init(
@@ -515,14 +515,16 @@ impl NpuFlowEngine {
         _iters_s8: usize,
         _unidir: bool,
         pool_thread_init: Option<Arc<dyn Fn() + Send + Sync>>,
+        trace: &mut dyn FnMut(&str),
     ) -> Result<Self, String> {
         unsafe {
+            trace(&format!("[NPU:init] 1/7 LoadLibrary({ort_dll})"));
             let lib = Library::new(ort_dll).map_err(|e| format!("LoadLibrary({ort_dll}): {e}"))?;
             let get_base: Symbol<unsafe extern "system" fn() -> *const OrtApiBase> =
                 lib.get(b"OrtGetApiBase\0").map_err(|e| format!("OrtGetApiBase: {e}"))?;
             let base = &*get_base();
-            let ver = CStr::from_ptr((base.get_version_string)()).to_string_lossy();
-            eprintln!("[NPU] Loaded ONNX Runtime {ver}");
+            let ver = CStr::from_ptr((base.get_version_string)()).to_string_lossy().into_owned();
+            trace(&format!("[NPU:init] 2/7 Loaded ONNX Runtime {ver}"));
 
             let api = (base.get_api)(22);
             if api.is_null() {
@@ -595,17 +597,20 @@ impl NpuFlowEngine {
                 nm_ab_out: CString::new("ab_out").unwrap(), nm_c_logits: CString::new("c_logits").unwrap(),
             };
 
+            trace("[NPU:init] 3/7 CreateEnv");
             let create_env: unsafe extern "system" fn(i32, *const c_char, *mut OrtEnvPtr) -> OrtStatusPtr =
                 std::mem::transmute(*api.add(IDX_CREATE_ENV));
             let log_id = CString::new("ally_fg_dualpyr").unwrap();
             Self::check_api(api, create_env(2, log_id.as_ptr(), &mut engine.env), "CreateEnv")?;
 
+            trace(&format!("[NPU:init] 4/7 RegisterExecutionProviderLibrary({vitis_dll})"));
             let reg_ep: unsafe extern "system" fn(OrtEnvPtr, *const c_char, *const u16) -> OrtStatusPtr =
                 std::mem::transmute(*api.add(IDX_REGISTER_EP_LIBRARY));
             let ep_reg_name = CString::new("VitisAIExecutionProvider").unwrap();
             let vitis_w = to_wide(vitis_dll);
             Self::check_api(api, reg_ep(engine.env, ep_reg_name.as_ptr(), vitis_w.as_ptr()), "RegisterExecutionProviderLibrary")?;
 
+            trace("[NPU:init] 5/7 GetEpDevices");
             let get_devs: unsafe extern "system" fn(OrtEnvPtr, *mut *const OrtEpDevicePtr, *mut usize) -> OrtStatusPtr =
                 std::mem::transmute(*api.add(IDX_GET_EP_DEVICES));
             let dev_name_fn: unsafe extern "system" fn(OrtEpDevicePtr) -> *const c_char =
@@ -631,14 +636,15 @@ impl NpuFlowEngine {
             if npu_dev.is_null() {
                 return Err("VitisAIExecutionProvider device not found.".into());
             }
-            eprintln!("[NPU] Found AMD XDNA 2 NPU (VitisAIExecutionProvider)!");
+            trace("[NPU:init] 5/7 Found AMD XDNA 2 NPU (VitisAIExecutionProvider)");
 
             let create_mem: unsafe extern "system" fn(i32, i32, *mut OrtMemoryInfoPtr) -> OrtStatusPtr =
                 std::mem::transmute(*api.add(IDX_CREATE_CPU_MEMORY_INFO));
             Self::check_api(api, create_mem(1, 0, &mut engine.mem_info), "CreateCpuMemoryInfo")?;
 
             let env_ptr = engine.env;
-            let create_ctx_session = |fname: &str| -> Result<OrtSessionPtr, String> {
+            let mut create_ctx_session = |fname: &str| -> Result<OrtSessionPtr, String> {
+                trace(&format!("[NPU:init] 6/7 CreateSession({fname})"));
                 let model_path = model_dir.join(fname);
                 let model_str = model_path.to_string_lossy();
                 let create_so: unsafe extern "system" fn(*mut OrtSessionOptionsPtr) -> OrtStatusPtr =
@@ -656,7 +662,6 @@ impl NpuFlowEngine {
                 Self::check_api(api, create_so(&mut so), "CreateSessionOptions")?;
 
                 // CRITICAL for handheld APU TDP: disable ORT's default 16-thread spinning pool per session!
-                // Without this, 4 sessions spawn 32+ busy-spinning CPU threads that steal 8-10W from iGPU!
                 let set_intra: unsafe extern "system" fn(OrtSessionOptionsPtr, i32) -> OrtStatusPtr =
                     std::mem::transmute(*api.add(IDX_SET_INTRA_OP_NUM_THREADS));
                 let set_inter: unsafe extern "system" fn(OrtSessionOptionsPtr, i32) -> OrtStatusPtr =
@@ -690,7 +695,7 @@ impl NpuFlowEngine {
             engine.sess_coarse = create_ctx_session(DUALPYR_MODEL_FILES[1])?;
             engine.sess_ref4   = create_ctx_session(DUALPYR_MODEL_FILES[2])?;
 
-            eprintln!("[NPU] AllyFG-DualPyr v4-Fast (3 monolithic EPContext=1 calls, 384x256 -> 192x128 PixelShuffle) ready!");
+            trace("[NPU:init] 7/7 All 3 DualPyr v4-Fast EPContext sessions ready!");
             Ok(engine)
         }
     }
